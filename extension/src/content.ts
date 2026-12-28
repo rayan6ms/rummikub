@@ -40,17 +40,68 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   let userManuallyPickedMode = false;
   let canvasObserver: ResizeObserver | null = null;
   let observedCanvas: HTMLCanvasElement | null = null;
+  let shiftedEl: HTMLElement | null = null;
+  let appliedShiftPx = 0;
+
+  /**
+   * On centered 1280-1440px viewports (like rummikub-apps.com), gently shift the game
+   * container into its unused left margin so the 304px dock sits beside the canvas
+   * with zero tile overlap and zero canvas scaling.
+   */
+  const syncDockLayout = (canvas: HTMLCanvasElement): void => {
+    const dockNeeded = 320;
+    const container =
+      document.getElementById("gameContainer") ?? canvas.parentElement;
+
+    if (hud.isCollapsed() || hud.isUserDragged() || !container) {
+      if (shiftedEl && appliedShiftPx !== 0) {
+        shiftedEl.style.transform = "";
+        appliedShiftPx = 0;
+        shiftedEl = null;
+      }
+      hud.positionNearCanvas(canvas);
+      overlay.syncRect();
+      return;
+    }
+
+    // Measure unshifted canvas bounds
+    const rect = canvas.getBoundingClientRect();
+    const unshiftedLeft = rect.left + appliedShiftPx;
+    const unshiftedRight = rect.right + appliedShiftPx;
+    const rightSpace = window.innerWidth - unshiftedRight;
+    const combinedSpace = unshiftedLeft + rightSpace;
+
+    let desiredShift = 0;
+    if (rightSpace < dockNeeded && combinedSpace >= dockNeeded + 12) {
+      desiredShift = Math.min(
+        Math.max(0, unshiftedLeft - 12),
+        Math.ceil(dockNeeded - rightSpace),
+      );
+    }
+
+    if (desiredShift !== appliedShiftPx || shiftedEl !== container) {
+      if (shiftedEl && shiftedEl !== container) {
+        shiftedEl.style.transform = "";
+      }
+      container.style.transform =
+        desiredShift > 0 ? `translateX(-${desiredShift}px)` : "";
+      shiftedEl = desiredShift > 0 ? container : null;
+      appliedShiftPx = desiredShift;
+    }
+
+    hud.positionNearCanvas(canvas);
+    overlay.syncRect();
+  };
 
   const ensureCanvasObserved = (canvas: HTMLCanvasElement): void => {
     if (observedCanvas === canvas) return;
     canvasObserver?.disconnect();
     observedCanvas = canvas;
     canvasObserver = new ResizeObserver(() => {
-      hud.positionNearCanvas(canvas);
-      overlay.syncRect();
+      syncDockLayout(canvas);
     });
     canvasObserver.observe(canvas);
-    hud.positionNearCanvas(canvas);
+    syncDockLayout(canvas);
   };
 
   const resolveEffectiveMode = (
@@ -106,8 +157,10 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       lastAnalysis = analysis;
       manualOverride = null;
       const primaryPlan = analysis.advice.plans[0] ?? null;
+      const initialStep = hud.renderAnalysis(analysis);
+      syncDockLayout(canvas);
       overlay.render(analysis.detection, primaryPlan);
-      hud.renderAnalysis(analysis);
+      overlay.setActiveStep(initialStep);
       return analysis;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -145,8 +198,9 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
         solveMs,
       };
       lastAnalysis = updated;
+      const initialStep = hud.renderAnalysis(updated);
       overlay.render(effectiveDetection, advice.plans[0] ?? null);
-      hud.renderAnalysis(updated);
+      overlay.setActiveStep(initialStep);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       hud.showError(`Strategy error: ${msg}`);
@@ -192,7 +246,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
           if (!wasInMatch) {
             wasInMatch = true;
             hud.setCollapsed(false);
-            hud.positionNearCanvas(canvas);
+            syncDockLayout(canvas);
           }
 
           if (turn.is_my_turn && !wasMyTurn) {
@@ -232,6 +286,10 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       lastAnalysis = null;
       manualOverride = null;
     },
+    onCollapseChange: () => {
+      const c = findGameCanvas();
+      if (c) syncDockLayout(c);
+    },
     onModeChange: (mode) => {
       userManuallyPickedMode = true;
       void reRunMode(mode);
@@ -266,11 +324,17 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     if (e.code === "KeyS") {
       e.preventDefault();
       void runSolve();
-    } else if (e.code === "ArrowRight" && lastAnalysis?.advice.playable) {
+    } else if (
+      (e.code === "Space" || e.code === "KeyD" || e.code === "ArrowRight") &&
+      lastAnalysis?.advice.playable
+    ) {
       e.preventDefault();
       const step = hud.stepBy(1);
       overlay.setActiveStep(step);
-    } else if (e.code === "ArrowLeft" && lastAnalysis?.advice.playable) {
+    } else if (
+      (e.code === "KeyA" || e.code === "ArrowLeft") &&
+      lastAnalysis?.advice.playable
+    ) {
       e.preventDefault();
       const step = hud.stepBy(-1);
       overlay.setActiveStep(step);
@@ -286,7 +350,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
 
   const onResize = () => {
     const c = findGameCanvas();
-    if (c) hud.positionNearCanvas(c);
+    if (c) syncDockLayout(c);
   };
   window.addEventListener("resize", onResize, { passive: true });
 
@@ -311,6 +375,11 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     destroy: () => {
       setAutoTurn(false);
       canvasObserver?.disconnect();
+      if (shiftedEl) {
+        shiftedEl.style.transform = "";
+        shiftedEl = null;
+        appliedShiftPx = 0;
+      }
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", onResize);
       overlay.destroy();

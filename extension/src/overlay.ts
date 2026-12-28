@@ -280,6 +280,22 @@ export class CanvasOverlay {
       const dstLetter = touchedLabels.get(step.anchor_set_idx) ?? String(stepIdx + 1);
       this.drawSetOutline(dstSet.bbox, dstLetter, "#ffffff", false);
 
+      // Mark outgoing tiles that are being pulled out of this anchored set
+      if (step.removed.length > 0) {
+        const remNeeded = new Map<string, number>();
+        for (const rt of step.removed) {
+          const c = tileCode(rt);
+          remNeeded.set(c, (remNeeded.get(c) ?? 0) + 1);
+        }
+        for (const dt of dstSet.tiles) {
+          const c = tileCode(dt.tile);
+          const rem = remNeeded.get(c) ?? 0;
+          if (rem <= 0) continue;
+          remNeeded.set(c, rem - 1);
+          this.drawOutgoingTile(dt.bbox);
+        }
+      }
+
       // Highlight source tiles & draw curved arrows directly to the target set
       for (const tr of step.added) {
         const srcTile = this.locateSourceTile(
@@ -446,6 +462,46 @@ export class CanvasOverlay {
       fill: "#0d192b",
     });
     txt.textContent = letter;
+    this.svg.appendChild(txt);
+  }
+
+  private drawOutgoingTile(b: BBox): void {
+    this.svg.appendChild(
+      el("rect", {
+        x: String(b.x - 2),
+        y: String(b.y - 2),
+        width: String(b.w + 4),
+        height: String(b.h + 4),
+        rx: "6",
+        fill: "rgba(239, 68, 68, 0.22)",
+        stroke: "#f87171",
+        "stroke-width": "3",
+        "stroke-dasharray": "5 3",
+      }),
+    );
+    const badgeW = 30;
+    const bx = b.x + (b.w - badgeW) / 2;
+    const by = b.y + b.h - 14;
+    this.svg.appendChild(
+      el("rect", {
+        x: String(bx),
+        y: String(by),
+        width: String(badgeW),
+        height: "15",
+        rx: "4",
+        fill: "#ef4444",
+      }),
+    );
+    const txt = el("text", {
+      x: String(bx + badgeW / 2),
+      y: String(by + 11),
+      "text-anchor": "middle",
+      "font-family": "ui-sans-serif, system-ui, sans-serif",
+      "font-size": "9",
+      "font-weight": "800",
+      fill: "#ffffff",
+    });
+    txt.textContent = "OUT";
     this.svg.appendChild(txt);
   }
 

@@ -17,6 +17,7 @@ import type {
 export interface HudCallbacks {
   onSolve: () => void;
   onClear: () => void;
+  onCollapseChange: (collapsed: boolean) => void;
   onModeChange: (mode: GameMode) => void;
   onSelectPlan: (planIdx: number) => void;
   onSelectStep: (stepIdx: number | null) => void;
@@ -253,6 +254,31 @@ const HUD_STYLES = `
   color: #0d192b;
 }
 
+.step-btn.primary {
+  background: #e9dec8;
+  border-color: #e9dec8;
+  color: #0d192b;
+}
+.step-btn.primary:hover {
+  background: #f6efe0;
+}
+.step-card.done {
+  opacity: 0.56;
+}
+.step-card.done .num-pill {
+  background: rgba(34, 197, 94, 0.24);
+  color: #86efac;
+}
+.out-pill {
+  font-size: 10px;
+  font-weight: 700;
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.16);
+  border: 1px solid rgba(239, 68, 68, 0.34);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
 .steps-list {
   display: flex;
   flex-direction: column;
@@ -458,6 +484,7 @@ export class SolverHud {
   private lastAnalysis: RunAnalysis | null = null;
   private selectedPlanIdx = 0;
   private activeStepIdx: number | null = null;
+  private completedSteps: Set<number> = new Set();
 
   constructor(callbacks: HudCallbacks) {
     this.callbacks = callbacks;
@@ -508,8 +535,7 @@ export class SolverHud {
     this.solveBtn.innerHTML = `Solve <span class="kbd">S</span>`;
     this.solveBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      this.dock.classList.remove("collapsed");
-      this.collapseBtn.textContent = "−";
+      this.setCollapsed(false);
       this.callbacks.onSolve();
     });
 
@@ -530,8 +556,8 @@ export class SolverHud {
     this.collapseBtn.title = "Collapse / Clear (Esc)";
     this.collapseBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const collapsed = this.dock.classList.toggle("collapsed");
-      this.collapseBtn.textContent = collapsed ? "+" : "−";
+      const collapsed = !this.dock.classList.contains("collapsed");
+      this.setCollapsed(collapsed);
       if (collapsed) {
         this.callbacks.onClear();
       }
@@ -593,8 +619,20 @@ export class SolverHud {
   }
 
   setCollapsed(collapsed: boolean): void {
+    const prev = this.dock.classList.contains("collapsed");
     this.dock.classList.toggle("collapsed", collapsed);
     this.collapseBtn.textContent = collapsed ? "+" : "−";
+    if (prev !== collapsed) {
+      this.callbacks.onCollapseChange(collapsed);
+    }
+  }
+
+  isCollapsed(): boolean {
+    return this.dock.classList.contains("collapsed");
+  }
+
+  isUserDragged(): boolean {
+    return this.userDragged;
   }
 
   setBusy(busy: boolean): void {
@@ -616,6 +654,11 @@ export class SolverHud {
     if (this.activeStepIdx === null) {
       this.activeStepIdx = delta > 0 ? 0 : len - 1;
     } else {
+      if (delta > 0) {
+        this.completedSteps.add(this.activeStepIdx);
+      } else {
+        this.completedSteps.delete(this.activeStepIdx - 1);
+      }
       const next = this.activeStepIdx + delta;
       if (next < 0 || next >= len) {
         this.activeStepIdx = null;
@@ -629,6 +672,7 @@ export class SolverHud {
 
   showError(message: string): void {
     this.lastAnalysis = null;
+    this.completedSteps.clear();
     this.body.innerHTML = `<div class="verdict err"><div class="verdict-title">Couldn't scan board</div><div class="verdict-sub">${escapeHtml(message)}</div></div>`;
   }
 
@@ -636,16 +680,21 @@ export class SolverHud {
     this.lastAnalysis = null;
     this.selectedPlanIdx = 0;
     this.activeStepIdx = null;
+    this.completedSteps.clear();
     this.renderBody();
   }
 
-  renderAnalysis(analysis: RunAnalysis): void {
+  renderAnalysis(analysis: RunAnalysis): number | null {
     this.lastAnalysis = analysis;
     this.selectedPlanIdx = 0;
-    this.activeStepIdx = null;
-    this.dock.classList.remove("collapsed");
-    this.collapseBtn.textContent = "−";
+    this.completedSteps.clear();
+    const firstPlan = analysis.advice.plans[0] ?? null;
+    // On multi-step moves, immediately spotlight Step 1 so live arrows appear with zero extra clicks
+    this.activeStepIdx =
+      firstPlan && firstPlan.move_plan.steps.length >= 2 ? 0 : null;
+    this.setCollapsed(false);
     this.renderBody();
+    return this.activeStepIdx;
   }
 
   destroy(): void {
@@ -664,7 +713,7 @@ export class SolverHud {
       const hint = document.createElement("div");
       hint.className = "hint-text";
       hint.textContent =
-        "Auto-solves when your turn starts (or press S anytime). Use ← / → to step through arrows on the board.";
+        "Auto-solves on your turn (or press S). Tap Space / D / A to step through arrows with your left hand while dragging.";
       this.body.appendChild(hint);
       return;
     }
@@ -725,8 +774,10 @@ export class SolverHud {
         btn.addEventListener("click", () => {
           if (this.selectedPlanIdx === idx) return;
           this.selectedPlanIdx = idx;
-          this.activeStepIdx = null;
+          this.completedSteps.clear();
+          this.activeStepIdx = p.move_plan.steps.length >= 2 ? 0 : null;
           this.callbacks.onSelectPlan(idx);
+          this.callbacks.onSelectStep(this.activeStepIdx);
           this.renderBody();
         });
         tabs.appendChild(btn);
@@ -767,16 +818,17 @@ export class SolverHud {
       const prevBtn = document.createElement("button");
       prevBtn.className = "step-btn";
       prevBtn.textContent = "←";
-      prevBtn.title = "Previous step (Left arrow)";
+      prevBtn.title = "Previous step (A or ←)";
       prevBtn.addEventListener("click", () => {
         const next = this.stepBy(-1);
         this.callbacks.onSelectStep(next);
       });
 
       const nextBtn = document.createElement("button");
-      nextBtn.className = "step-btn";
-      nextBtn.textContent = "→";
-      nextBtn.title = "Next step (Right arrow)";
+      nextBtn.className = "step-btn primary";
+      const isLast = this.activeStepIdx === steps.length - 1;
+      nextBtn.textContent = isLast ? "Done ␣" : "Next ␣";
+      nextBtn.title = "Mark step done & advance (Space, D, or →)";
       nextBtn.addEventListener("click", () => {
         const next = this.stepBy(1);
         this.callbacks.onSelectStep(next);
@@ -801,9 +853,14 @@ export class SolverHud {
     touchedLabels: Map<number, string>,
     _detection: BoardDetection,
   ): HTMLDivElement {
+    const isActive = this.activeStepIdx === idx;
+    const isDone = !isActive && this.completedSteps.has(idx);
     const card = document.createElement("div");
-    card.className =
-      this.activeStepIdx === idx ? "step-card active" : "step-card";
+    card.className = isActive
+      ? "step-card active"
+      : isDone
+        ? "step-card done"
+        : "step-card";
     card.addEventListener("click", () => {
       const next = this.activeStepIdx === idx ? null : idx;
       this.activeStepIdx = next;
@@ -823,11 +880,17 @@ export class SolverHud {
     const row = document.createElement("div");
     row.className = "tile-row";
 
+    const badgeText = isDone ? "✓" : String(idx + 1);
+
     if (step.kind === "modify_set") {
       const letter = touchedLabels.get(step.anchor_set_idx) ?? "?";
+      const outHtml =
+        step.removed.length > 0
+          ? `<span class="out-pill">out ${step.removed.map((t) => (t.kind === "joker" ? "★" : tileCode(t).replace("_", ""))).join(", ")}</span>`
+          : `<span class="step-meta">+${step.added.length}</span>`;
       head.innerHTML = `
-        <span class="step-num"><span class="num-pill">${idx + 1}</span> Edit <span class="set-tag">${letter}</span></span>
-        <span class="step-meta">+${step.added.length}${step.removed.length > 0 ? ` / −${step.removed.length}` : ""}</span>
+        <span class="step-num"><span class="num-pill">${badgeText}</span> Edit <span class="set-tag">${letter}</span></span>
+        ${outHtml}
       `;
 
       // Map incoming tiles so we badge only the newly added tiles inside the resulting set
@@ -853,7 +916,7 @@ export class SolverHud {
       }
     } else {
       head.innerHTML = `
-        <span class="step-num"><span class="num-pill">${idx + 1}</span> <span class="set-tag new">New</span></span>
+        <span class="step-num"><span class="num-pill">${badgeText}</span> <span class="set-tag new">New</span></span>
         <span class="step-meta">${step.transfers.length} tiles</span>
       `;
 
