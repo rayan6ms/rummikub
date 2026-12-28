@@ -417,13 +417,36 @@ pub fn recommend_strategies(
         ),
     };
 
-    let tip = format!(
-        "{} · {} drag{} · {} pts left in rack",
-        primary.reason,
-        primary.move_plan.total_drags,
-        plural(primary.move_plan.total_drags),
-        primary.rack_after.deadwood_points
-    );
+    let tip = match primary.kind {
+        PlanKind::BestPlay => {
+            if primary.solution.jokers_played > 0 {
+                format!(
+                    "Uses {} Joker{} · {} drag{} · {} pts left",
+                    primary.solution.jokers_played,
+                    plural(primary.solution.jokers_played),
+                    primary.move_plan.total_drags,
+                    plural(primary.move_plan.total_drags),
+                    primary.rack_after.deadwood_points
+                )
+            } else {
+                format!(
+                    "{} drag{} across {} set{} · {} pts left",
+                    primary.move_plan.total_drags,
+                    plural(primary.move_plan.total_drags),
+                    primary.solution.touched_sets.len().max(1),
+                    plural(primary.solution.touched_sets.len().max(1) as u32),
+                    primary.rack_after.deadwood_points
+                )
+            }
+        }
+        _ => format!(
+            "{} · {} drag{} · {} pts left",
+            primary.reason,
+            primary.move_plan.total_drags,
+            plural(primary.move_plan.total_drags),
+            primary.rack_after.deadwood_points
+        ),
+    };
 
     StrategicAdvice {
         mode,

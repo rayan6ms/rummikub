@@ -153,7 +153,21 @@ export function tileCode(tile: Tile): string {
 }
 
 export function tileLabel(tile: Tile): string {
-  return tile.kind === "joker" ? "★" : String(tile.value);
+  return tile.kind === "joker" ? "J" : String(tile.value);
+}
+
+export function tileColorName(tile: Tile): string {
+  if (tile.kind === "joker") {
+    return tile.color === "Red" ? "Red" : "Black";
+  }
+  return tile.color === "Yellow" ? "Orange" : tile.color;
+}
+
+export function tileAccessibleName(tile: Tile): string {
+  if (tile.kind === "joker") {
+    return `${tile.color} Joker`;
+  }
+  return `${tile.value} ${tileColorName(tile)}`;
 }
 
 export function tileColorClass(tile: Tile): string {

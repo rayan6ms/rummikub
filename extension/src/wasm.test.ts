@@ -7,6 +7,7 @@ import initWasm, {
   detect_only,
   recommend_only,
 } from "./wasm-pkg/rummikub_wasm.js";
+import { buildPlanProvenance, getActiveParkedTiles } from "./step-tracker";
 import { parseTileCode, tileCode } from "./types";
 import type { BoardDetection, StrategicAdvice, TurnState } from "./types";
 
@@ -103,6 +104,16 @@ describe("rummikub WASM strategy + vision bindings", () => {
     expect(full.advice.plans[0].kind).toBe("win");
     expect(full.advice.plans[0].solution.tiles_played).toBe(3);
     expect(full.advice.plans[0].move_plan.steps.length).toBeGreaterThanOrEqual(5);
+
+    const prov = buildPlanProvenance(full.advice.plans[0].move_plan);
+    expect(prov.outgoing.length).toBeGreaterThan(0);
+    const firstOutStep = prov.outgoing[0].fromStepIdx;
+    const parkedAfterFirstOut = getActiveParkedTiles(
+      prov,
+      new Set([firstOutStep]),
+    );
+    expect(parkedAfterFirstOut.length).toBeGreaterThan(0);
+    expect(parkedAfterFirstOut[0].toStepIdx).not.toBeNull();
     console.log(
       `WASM E2E on game.png (${width}x${height}): vision=${visMs.toFixed(1)}ms, full=${totalMs.toFixed(1)}ms, steps=${full.advice.plans[0].move_plan.steps.length}, drags=${full.advice.plans[0].move_plan.total_drags}`,
     );
