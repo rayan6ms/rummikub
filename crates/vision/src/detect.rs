@@ -34,13 +34,86 @@ pub struct DetectedSet {
     pub bbox: BBox,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnState {
+    pub in_match: bool,
+    pub is_my_turn: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardDetection {
     pub width: u32,
     pub height: u32,
     pub rack_top_y: u32,
+    pub in_match: bool,
+    pub is_my_turn: bool,
     pub table_sets: Vec<DetectedSet>,
     pub rack_tiles: Vec<DetectedTile>,
+}
+
+/// Fast (<0.05 ms) check for whether an active match is visible (wooden rack present)
+/// and whether it is currently the local player's turn (green timer ring around bottom-left avatar).
+pub fn detect_turn_state(rgba: &[u8], width: u32, height: u32) -> TurnState {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 64 || h < 64 || rgba.len() < w * h * 4 {
+        return TurnState {
+            in_match: false,
+            is_my_turn: false,
+        };
+    }
+
+    // 1. Check wooden rack presence in the bottom 25% center band (stride 2 for speed)
+    let rx0 = (w as f32 * 0.22) as usize;
+    let rx1 = (w as f32 * 0.78) as usize;
+    let ry0 = (h as f32 * 0.76) as usize;
+    let ry1 = (h as f32 * 0.99) as usize;
+    let mut wood_px = 0usize;
+    let mut rack_samples = 0usize;
+    for y in (ry0..ry1).step_by(2) {
+        let row = y * w;
+        for x in (rx0..rx1).step_by(2) {
+            let off = (row + x) * 4;
+            if is_wood_rgb(rgba[off], rgba[off + 1], rgba[off + 2]) {
+                wood_px += 1;
+            }
+            rack_samples += 1;
+        }
+    }
+    let in_match = rack_samples > 0 && (wood_px as f32) / (rack_samples as f32) >= 0.08;
+    if !in_match {
+        return TurnState {
+            in_match: false,
+            is_my_turn: false,
+        };
+    }
+
+    // 2. Check for the bright green active-turn ring around the bottom-left player avatar
+    let ax0 = 0usize;
+    let ax1 = (w as f32 * 0.14) as usize;
+    let ay0 = (h as f32 * 0.72) as usize;
+    let ay1 = (h as f32 * 0.97) as usize;
+    let mut green_px = 0usize;
+    let mut avatar_samples = 0usize;
+    for y in (ay0..ay1).step_by(2) {
+        let row = y * w;
+        for x in (ax0..ax1).step_by(2) {
+            let off = (row + x) * 4;
+            let r = rgba[off] as i32;
+            let g = rgba[off + 1] as i32;
+            let b = rgba[off + 2] as i32;
+            if g >= 145 && (g - r) >= 42 && (g - b) >= 32 {
+                green_px += 1;
+            }
+            avatar_samples += 1;
+        }
+    }
+    let is_my_turn = avatar_samples > 0 && (green_px as f32) / (avatar_samples as f32) >= 0.012;
+
+    TurnState {
+        in_match,
+        is_my_turn,
+    }
 }
 
 /// Detect all table sets and rack tiles directly from an RGBA frame buffer.
@@ -52,40 +125,39 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
             width,
             height,
             rack_top_y: height,
+            in_match: false,
+            is_my_turn: false,
             table_sets: Vec::new(),
             rack_tiles: Vec::new(),
         };
     }
 
+    let turn = detect_turn_state(rgba, width, height);
+
     // 1. Dynamically detect the wooden rack band near the bottom of the canvas
+    //    (robust even when row 1 of the rack is 100% packed with cream tiles)
     let rack_top_y = detect_rack_top_y(rgba, w, h);
 
     // 2. Build cream tile body mask inside the playable region (excluding extreme left/right HUD margins)
     let x_min = (w as f32 * 0.10) as usize;
     let x_max = (w as f32 * 0.89) as usize;
     let y_min = (h as f32 * 0.02) as usize;
-    let y_max = (h as f32 * 0.985) as usize;
+    let y_max = (h as f32 * 0.99) as usize;
 
     let mut mask = vec![0u8; w * h];
     for y in y_min..y_max {
         let row = y * w;
         for x in x_min..x_max {
             let off = (row + x) * 4;
-            let r = rgba[off];
-            let g = rgba[off + 1];
-            let b = rgba[off + 2];
-            let mx = r.max(g).max(b);
-            let mn = r.min(g).min(b);
-            // Cream/off-white tile body: bright and low-chroma
-            if mx >= 165 && mn >= 140 && (mx - mn) <= 48 {
+            if is_cream_tile_rgb(rgba[off], rgba[off + 1], rgba[off + 2]) {
                 mask[row + x] = 1;
             }
         }
     }
 
     // 3. Vertical column-run opening: erase thin horizontal highlights (like the wood rack groove!)
-    //    while keeping full-height tile bodies intact.
-    let min_vrun = ((h as f32) * 0.022).round().max(6.0) as usize;
+    //    while keeping full-height tile bodies intact, including zoomed-out late-game boards.
+    let min_vrun = ((h as f32) * 0.016).round().max(5.0) as usize;
     for x in x_min..x_max {
         let mut y = y_min;
         while y < y_max {
@@ -109,7 +181,7 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
     let mut stack: Vec<(usize, usize)> = Vec::with_capacity(1024);
     let mut raw_boxes: Vec<(BBox, usize)> = Vec::new();
 
-    let min_tile_h = ((h as f32) * 0.055).max(20.0) as u32;
+    let min_tile_h = ((h as f32) * 0.042).max(18.0) as u32;
     let max_tile_h = ((h as f32) * 0.24).max(80.0) as u32;
     let min_tile_w = ((min_tile_h as f32) * 0.45) as u32;
 
@@ -257,50 +329,107 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
         width,
         height,
         rack_top_y,
+        in_match: turn.in_match,
+        is_my_turn: turn.is_my_turn,
         table_sets,
         rack_tiles,
     }
 }
 
-/// Detect the Y coordinate where the wooden tile rack starts (bottom ~30% of canvas).
+#[inline]
+fn is_wood_rgb(r: u8, g: u8, b: u8) -> bool {
+    let (ri, gi, bi) = (r as i32, g as i32, b as i32);
+    (135..=245).contains(&ri)
+        && (95..=210).contains(&gi)
+        && (60..=165).contains(&bi)
+        && (ri - bi) >= 42
+        && (ri - gi) >= 12
+}
+
+#[inline]
+fn is_cream_tile_rgb(r: u8, g: u8, b: u8) -> bool {
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    mx >= 160 && mn >= 132 && (mx - mn) <= 55 && !is_wood_rgb(r, g, b)
+}
+
+#[inline]
+fn is_blue_felt_rgb(r: u8, g: u8, b: u8) -> bool {
+    let (ri, gi, bi) = (r as i32, g as i32, b as i32);
+    bi >= 55 && (bi - ri) >= 32 && (bi - gi) >= 10
+}
+
+/// Detect the Y coordinate where the wooden tile rack starts (bottom ~28% of canvas).
+///
+/// Works reliably even when row 1 of the rack is 100% packed wall-to-wall with 14+ tiles
+/// by anchoring on the bottom wooden shelf and scanning upward across wood+tile rows
+/// until hitting the blue table felt gap above the rack.
 fn detect_rack_top_y(rgba: &[u8], w: usize, h: usize) -> u32 {
-    let x0 = (w as f32 * 0.25) as usize;
-    let x1 = (w as f32 * 0.75) as usize;
-    let y_start = (h as f32 * 0.55) as usize;
+    let x0 = (w as f32 * 0.23) as usize;
+    let x1 = (w as f32 * 0.77) as usize;
+    let y_min_scan = (h as f32 * 0.60) as usize;
     let span = (x1 - x0).max(1) as f32;
 
-    let mut wood_rows = Vec::new();
-    for y in y_start..h {
+    // Step 1: find the lowest row containing warm wood (bottom rack shelf lip)
+    let mut bottom_wood_y: Option<usize> = None;
+    for y in (y_min_scan..h).rev() {
         let row = y * w;
         let mut wood_px = 0usize;
         for x in x0..x1 {
             let off = (row + x) * 4;
-            let r = rgba[off] as i32;
-            let g = rgba[off + 1] as i32;
-            let b = rgba[off + 2] as i32;
-            // Warm wooden rack color: R > G > B with warm chroma
-            if (135..=245).contains(&r)
-                && (95..=210).contains(&g)
-                && (60..=165).contains(&b)
-                && (r - b) >= 42
-                && (r - g) >= 12
-            {
+            if is_wood_rgb(rgba[off], rgba[off + 1], rgba[off + 2]) {
                 wood_px += 1;
             }
         }
-        if (wood_px as f32) / span >= 0.28 {
-            wood_rows.push(y as u32);
+        if (wood_px as f32) / span >= 0.20 {
+            bottom_wood_y = Some(y);
+            break;
         }
     }
 
-    if let Some(&first_wood_y) = wood_rows.first() {
-        // Tiles sitting on the top rack shelf protrude slightly above the top edge of the wood
-        let margin = ((h as f32) * 0.03).round() as u32;
-        first_wood_y.saturating_sub(margin)
-    } else {
-        // Fallback if rack isn't visible
-        ((h as f32) * 0.74).round() as u32
+    let Some(mut cur_y) = bottom_wood_y else {
+        return ((h as f32) * 0.74).round() as u32;
+    };
+
+    // Step 2: scan upward from bottom_wood_y while each row belongs to the rack
+    // (predominantly wood + rack tiles, with almost no blue table felt)
+    let mut top_rack_y = cur_y;
+    let mut consecutive_blue = 0usize;
+
+    while cur_y > y_min_scan {
+        let row = cur_y * w;
+        let mut rack_or_tile = 0usize;
+        let mut blue_px = 0usize;
+        for x in x0..x1 {
+            let off = (row + x) * 4;
+            let (r, g, b) = (rgba[off], rgba[off + 1], rgba[off + 2]);
+            if is_blue_felt_rgb(r, g, b) {
+                blue_px += 1;
+            } else if is_wood_rgb(r, g, b) || is_cream_tile_rgb(r, g, b) {
+                rack_or_tile += 1;
+            }
+        }
+        let blue_frac = (blue_px as f32) / span;
+        let rack_frac = (rack_or_tile as f32) / span;
+
+        if blue_frac >= 0.22 {
+            consecutive_blue += 1;
+            if consecutive_blue >= 3 {
+                break;
+            }
+        } else if rack_frac >= 0.55 {
+            consecutive_blue = 0;
+            top_rack_y = cur_y;
+        }
+        cur_y -= 1;
     }
+
+    // Clamp inside plausible rack top band [0.66H .. 0.80H] and give a small margin
+    // for tiles sitting slightly proud of the top wood lip
+    let margin = ((h as f32) * 0.025).round() as usize;
+    let lo = (h as f32 * 0.66) as usize;
+    let hi = (h as f32 * 0.80) as usize;
+    top_rack_y.saturating_sub(margin).clamp(lo, hi) as u32
 }
 
 /// Find exact seam x-coordinates dividing a merged horizontal strip of `count` tiles.

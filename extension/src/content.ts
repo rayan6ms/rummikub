@@ -1,6 +1,6 @@
 import {
   analyzeCanvas,
-  computeFrameFingerprint,
+  checkCanvasTurnState,
   findGameCanvas,
   initEngine,
   reRecommendBoard,
@@ -11,6 +11,7 @@ import type { BoardDetection, GameMode, RunAnalysis, Tile } from "./types";
 
 export interface MountConfig {
   wasmUrl?: string;
+  autoTurn?: boolean;
 }
 
 export function mountRummikubAssistant(config: MountConfig = {}): {
@@ -29,11 +30,43 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   const overlay = new CanvasOverlay();
   let lastDetection: BoardDetection | null = null;
   let lastAnalysis: RunAnalysis | null = null;
+  let lastRackCount: number | null = null;
   let busy = false;
-  let autoTimer: number | null = null;
-  let lastFp = "";
-  let pendingFp = "";
-  let stableCount = 0;
+  let pollTimer: number | null = null;
+  let settleTimer: number | null = null;
+  let wasMyTurn = false;
+  let userManuallyPickedMode = false;
+
+  const resolveEffectiveMode = (
+    detection: BoardDetection,
+    currentMode: GameMode,
+  ): GameMode => {
+    const rackCount = detection.rack_tiles.length;
+
+    // 1. If the table is completely empty on turn 1, a 30pt initial meld is always required
+    if (detection.table_sets.length === 0 && currentMode === "smart" && !userManuallyPickedMode) {
+      hud.setMode("initial_meld");
+      lastRackCount = rackCount;
+      return "initial_meld";
+    }
+
+    // 2. If we were in 30pt mode and our rack just dropped by >=3 tiles since last turn,
+    //    we completed the initial meld -> automatically transition to Smart mode!
+    if (
+      currentMode === "initial_meld" &&
+      detection.table_sets.length > 0 &&
+      lastRackCount !== null &&
+      lastRackCount - rackCount >= 3
+    ) {
+      hud.setMode("smart");
+      userManuallyPickedMode = false;
+      lastRackCount = rackCount;
+      return "smart";
+    }
+
+    lastRackCount = rackCount;
+    return currentMode;
+  };
 
   const runSolve = async (): Promise<RunAnalysis | null> => {
     if (busy) return null;
@@ -48,7 +81,11 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       await initEngine(config.wasmUrl);
       overlay.attach(canvas);
       hud.positionNearCanvas(canvas);
-      const analysis = await analyzeCanvas(canvas, hud.getMode());
+      const analysis = await analyzeCanvas(
+        canvas,
+        hud.getMode(),
+        resolveEffectiveMode,
+      );
       lastDetection = analysis.detection;
       lastAnalysis = analysis;
       const primaryPlan = analysis.advice.plans[0] ?? null;
@@ -93,36 +130,59 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     }
   };
 
-  const setAutoMode = (enabled: boolean): void => {
-    if (autoTimer !== null) {
-      window.clearInterval(autoTimer);
-      autoTimer = null;
+  const setAutoTurn = (enabled: boolean): void => {
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (settleTimer !== null) {
+      window.clearTimeout(settleTimer);
+      settleTimer = null;
     }
     if (!enabled) return;
 
-    lastFp = "";
-    pendingFp = "";
-    stableCount = 0;
-
-    autoTimer = window.setInterval(() => {
+    wasMyTurn = false;
+    pollTimer = window.setInterval(() => {
       if (busy) return;
       const canvas = findGameCanvas();
       if (!canvas) return;
-      const fp = computeFrameFingerprint(canvas);
-      if (!fp || fp === lastFp) return;
 
-      if (fp === pendingFp) {
-        stableCount += 1;
-        if (stableCount >= 2) {
-          lastFp = fp;
-          stableCount = 0;
-          void runSolve();
-        }
-      } else {
-        pendingFp = fp;
-        stableCount = 0;
-      }
-    }, 450);
+      void checkCanvasTurnState(canvas)
+        .then((turn) => {
+          if (!turn.in_match) {
+            if (wasMyTurn) {
+              wasMyTurn = false;
+              lastRackCount = null;
+              overlay.clear();
+              hud.clearResult();
+            }
+            return;
+          }
+
+          if (turn.is_my_turn && !wasMyTurn) {
+            // Turn just started! Wait 450ms for animations to settle, then solve ONCE.
+            // Never re-triggers mid-turn while you drag tiles or step through arrows.
+            wasMyTurn = true;
+            if (settleTimer !== null) window.clearTimeout(settleTimer);
+            settleTimer = window.setTimeout(() => {
+              settleTimer = null;
+              void runSolve();
+            }, 450);
+          } else if (!turn.is_my_turn && wasMyTurn) {
+            // Turn ended -> clear stale overlay so opponents' plays stay unobstructed
+            wasMyTurn = false;
+            if (settleTimer !== null) {
+              window.clearTimeout(settleTimer);
+              settleTimer = null;
+            }
+            overlay.clear();
+            hud.clearResult();
+            lastDetection = null;
+            lastAnalysis = null;
+          }
+        })
+        .catch(() => {});
+    }, 400);
   };
 
   const hud = new SolverHud({
@@ -136,6 +196,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       lastAnalysis = null;
     },
     onModeChange: (mode) => {
+      userManuallyPickedMode = true;
       void reRunMode(mode);
     },
     onSelectPlan: (planIdx) => {
@@ -153,7 +214,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       overlay.setDebugMode(enabled);
     },
     onAutoChange: (enabled) => {
-      setAutoMode(enabled);
+      setAutoTurn(enabled);
     },
     onManualBoardApply: (tableSets, rack) => {
       void reRunMode(hud.getMode(), tableSets, rack);
@@ -191,12 +252,17 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   };
   window.addEventListener("resize", onResize, { passive: true });
 
-  // Position cleanly if canvas already exists, and pre-warm WASM silently
   const existingCanvas = findGameCanvas();
   if (existingCanvas) {
     hud.positionNearCanvas(existingCanvas);
   }
-  void initEngine(config.wasmUrl).catch(() => {});
+  void initEngine(config.wasmUrl)
+    .then(() => {
+      if (config.autoTurn !== false) {
+        setAutoTurn(true);
+      }
+    })
+    .catch(() => {});
 
   return {
     solve: runSolve,
@@ -205,7 +271,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       overlay.setActiveStep(stepIdx);
     },
     destroy: () => {
-      setAutoMode(false);
+      setAutoTurn(false);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", onResize);
       overlay.destroy();

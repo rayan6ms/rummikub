@@ -3,11 +3,12 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import initWasm, {
   analyze_and_recommend,
+  check_turn_state,
   detect_only,
   recommend_only,
 } from "./wasm-pkg/rummikub_wasm.js";
 import { parseTileCode, tileCode } from "./types";
-import type { BoardDetection, StrategicAdvice } from "./types";
+import type { BoardDetection, StrategicAdvice, TurnState } from "./types";
 
 const wasmBytes = readFileSync(
   resolve(import.meta.dir, "../dist/wasm/rummikub_wasm_bg.wasm"),
@@ -74,10 +75,16 @@ describe("rummikub WASM strategy + vision bindings", () => {
     const height = view.getUint32(4, true);
     const rgba = new Uint8Array(buf.buffer, buf.byteOffset + 8);
 
+    const turn = check_turn_state(rgba, width, height) as TurnState;
+    expect(turn.in_match).toBe(true);
+    expect(turn.is_my_turn).toBe(true);
+
     const t0 = performance.now();
     const det = detect_only(rgba, width, height) as BoardDetection;
     const visMs = performance.now() - t0;
 
+    expect(det.in_match).toBe(true);
+    expect(det.is_my_turn).toBe(true);
     expect(det.table_sets.length).toBe(21);
     expect(det.rack_tiles.map((t) => tileCode(t.tile))).toEqual([
       "4_B",

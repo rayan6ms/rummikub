@@ -1,7 +1,7 @@
 use rummikub_solver::{
     recommend_strategies, solve_board, GameMode, SolveOptions, StrategicAdvice, Tile,
 };
-use rummikub_vision::{detect_board, BoardDetection};
+use rummikub_vision::{detect_board, detect_turn_state, BoardDetection};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -9,6 +9,13 @@ use wasm_bindgen::prelude::*;
 struct RecommendResponse {
     detection: BoardDetection,
     advice: StrategicAdvice,
+}
+
+/// Fast (<0.05 ms) check for active match & local player's green turn ring.
+#[wasm_bindgen]
+pub fn check_turn_state(rgba: &[u8], width: u32, height: u32) -> Result<JsValue, JsValue> {
+    let state = detect_turn_state(rgba, width, height);
+    serde_wasm_bindgen::to_value(&state).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 /// Detect all table sets and rack tiles from an RGBA canvas pixel buffer.

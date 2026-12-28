@@ -40,6 +40,7 @@
         ctx.drawImage(img, 0, 0);
         const app = window.mountRummikubAssistant({
           wasmUrl: "./dist/wasm/rummikub_wasm_bg.wasm",
+          autoTurn: false,
         });
         await app.solve();
         const stepParam = new URLSearchParams(location.search).get("step");

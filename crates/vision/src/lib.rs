@@ -3,7 +3,9 @@ pub mod detect;
 pub mod templates;
 
 pub use classify::{classify_tile, extract_glyph_vector, Classification};
-pub use detect::{detect_board, BBox, BoardDetection, DetectedSet, DetectedTile};
+pub use detect::{
+    detect_board, detect_turn_state, BBox, BoardDetection, DetectedSet, DetectedTile, TurnState,
+};
 pub use templates::{GLYPH_TEMPLATES, TEMPLATE_LEN, TEMPLATE_SIZE};
 
 #[cfg(test)]
@@ -142,5 +144,116 @@ mod tests {
             assert_eq!(got_table, base_table, "table mismatch at {rw}x{rh}");
             assert_eq!(got_rack, base_rack, "rack mismatch at {rw}x{rh}");
         }
+    }
+
+    #[test]
+    fn detects_turn_ring_and_match_presence() {
+        let path = workspace_root().join("fixtures/game.png");
+        let orig = image::open(&path).unwrap().to_rgba8();
+        let (w, h) = orig.dimensions();
+
+        // Real screenshot: Rayan's green turn ring is active + wooden rack present
+        let active = detect_turn_state(orig.as_raw(), w, h);
+        assert!(active.in_match);
+        assert!(active.is_my_turn);
+
+        // Paint out bottom-left green turn ring -> still in_match, no longer my turn
+        let mut opponent_turn = orig.clone();
+        for y in (h * 72 / 100)..(h * 97 / 100) {
+            for x in 0..(w * 14 / 100) {
+                let p = opponent_turn.get_pixel_mut(x, y);
+                if p[1] >= 140 && p[1] as i32 - p[0] as i32 >= 35 {
+                    *p = image::Rgba([14, 48, 102, 255]);
+                }
+            }
+        }
+        let inactive = detect_turn_state(opponent_turn.as_raw(), w, h);
+        assert!(inactive.in_match);
+        assert!(!inactive.is_my_turn);
+
+        // Solid dark blue menu screen -> not in match
+        let lobby = vec![15u8; (w * h * 4) as usize];
+        let menu = detect_turn_state(&lobby, w, h);
+        assert!(!menu.in_match);
+        assert!(!menu.is_my_turn);
+    }
+
+    #[test]
+    fn detects_empty_table_with_packed_two_row_20_tile_rack() {
+        let root = workspace_root();
+        let mut canvas = image::open(root.join("fixtures/game.png"))
+            .unwrap()
+            .to_rgba8();
+        let (w, h) = canvas.dimensions();
+
+        // Clear the blue table area completely (simulate Turn 1 empty table)
+        for y in 0..465u32 {
+            for x in 140..990u32 {
+                canvas.put_pixel(x, y, image::Rgba([15, 55, 118, 255]));
+            }
+        }
+
+        // Pack 11 tiles wall-to-wall across row 1 AND 9 tiles across row 2 of the wooden rack!
+        let row1 = [
+            "1_K", "2_B", "3_Y", "4_R", "5_K", "6_B", "7_Y", "8_R", "9_K", "10_B", "11_Y",
+        ];
+        let row2 = [
+            "12_R", "13_K", "1_R", "2_Y", "3_B", "7_R", "8_B", "0_K", "0_R",
+        ];
+
+        let tile_w = 46u32;
+        let tile_h = 68u32;
+
+        // Clear existing 3 rack tiles with wood color before compositing fresh packed rows
+        for y in 472..626u32 {
+            for x in 252..804u32 {
+                let c = if y == 550 || y == 551 {
+                    image::Rgba([235, 222, 200, 255]) // bright shelf highlight groove
+                } else {
+                    image::Rgba([206, 165, 126, 255])
+                };
+                canvas.put_pixel(x, y, c);
+            }
+        }
+
+        for (i, code) in row1.iter().enumerate() {
+            let spr = image::open(root.join(format!("fixtures/tiles/{code}.png")))
+                .unwrap()
+                .to_rgba8();
+            let resized =
+                image::imageops::resize(&spr, tile_w, tile_h, image::imageops::FilterType::Triangle);
+            let ox = 258 + (i as u32) * (tile_w + 3);
+            let oy = 474;
+            image::imageops::overlay(&mut canvas, &resized, ox as i64, oy as i64);
+        }
+        for (i, code) in row2.iter().enumerate() {
+            let spr = image::open(root.join(format!("fixtures/tiles/{code}.png")))
+                .unwrap()
+                .to_rgba8();
+            let resized =
+                image::imageops::resize(&spr, tile_w, tile_h, image::imageops::FilterType::Triangle);
+            let ox = 258 + (i as u32) * (tile_w + 3);
+            let oy = 556;
+            image::imageops::overlay(&mut canvas, &resized, ox as i64, oy as i64);
+        }
+
+        let det = detect_board(canvas.as_raw(), w, h);
+        assert!(det.in_match);
+        assert!(det.is_my_turn);
+        assert!(
+            det.table_sets.is_empty(),
+            "empty table should have 0 table sets, got {:?}",
+            det.table_sets
+                .iter()
+                .map(|s| s.tiles.iter().map(|t| t.tile.code()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+        let got_rack: Vec<String> = det.rack_tiles.iter().map(|t| t.tile.code()).collect();
+        let expected: Vec<String> = row1
+            .iter()
+            .chain(row2.iter())
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(got_rack, expected);
     }
 }

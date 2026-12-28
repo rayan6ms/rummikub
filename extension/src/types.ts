@@ -28,10 +28,17 @@ export interface DetectedSet {
   bbox: BBox;
 }
 
+export interface TurnState {
+  in_match: boolean;
+  is_my_turn: boolean;
+}
+
 export interface BoardDetection {
   width: number;
   height: number;
   rack_top_y: number;
+  in_match: boolean;
+  is_my_turn: boolean;
   table_sets: DetectedSet[];
   rack_tiles: DetectedTile[];
 }

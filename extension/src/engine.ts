@@ -1,4 +1,5 @@
 import initWasm, {
+  check_turn_state,
   detect_only,
   recommend_only,
 } from "./wasm-pkg/rummikub_wasm.js";
@@ -8,13 +9,14 @@ import type {
   RunAnalysis,
   StrategicAdvice,
   Tile,
+  TurnState,
 } from "./types";
 
 let wasmReady: Promise<void> | null = null;
 let scratchCanvas: HTMLCanvasElement | null = null;
 let scratchCtx: CanvasRenderingContext2D | null = null;
-let thumbCanvas: HTMLCanvasElement | null = null;
-let thumbCtx: CanvasRenderingContext2D | null = null;
+let pollCanvas: HTMLCanvasElement | null = null;
+let pollCtx: CanvasRenderingContext2D | null = null;
 
 export function initEngine(wasmUrl?: string): Promise<void> {
   if (!wasmReady) {
@@ -97,29 +99,42 @@ export function captureCanvasRgba(
   });
 }
 
-export function computeFrameFingerprint(canvas: HTMLCanvasElement): string {
-  if (!thumbCanvas) {
-    thumbCanvas = document.createElement("canvas");
-    thumbCanvas.width = 24;
-    thumbCanvas.height = 14;
-    thumbCtx = thumbCanvas.getContext("2d", { willReadFrequently: true });
+/**
+ * Ultra-fast (<0.2 ms) check for active match & green bottom-left turn ring
+ * using a small 240x135 downsampled frame.
+ */
+export async function checkCanvasTurnState(
+  canvas: HTMLCanvasElement,
+): Promise<TurnState> {
+  if (canvas.width < 64 || canvas.height < 64) {
+    return { in_match: false, is_my_turn: false };
   }
-  if (!thumbCtx || canvas.width === 0 || canvas.height === 0) return "";
-  thumbCtx.drawImage(canvas, 0, 0, 24, 14);
-  const data = thumbCtx.getImageData(0, 0, 24, 14).data;
-  let hash = 2166136261;
-  for (let i = 0; i < data.length; i += 4) {
-    const q =
-      ((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4);
-    hash ^= q;
-    hash = Math.imul(hash, 16777619);
+  await initEngine();
+  const pw = 240;
+  const ph = Math.max(120, Math.round((canvas.height / canvas.width) * pw));
+  if (!pollCanvas) {
+    pollCanvas = document.createElement("canvas");
+    pollCtx = pollCanvas.getContext("2d", { willReadFrequently: true });
   }
-  return (hash >>> 0).toString(16);
+  if (!pollCtx) return { in_match: false, is_my_turn: false };
+  if (pollCanvas.width !== pw || pollCanvas.height !== ph) {
+    pollCanvas.width = pw;
+    pollCanvas.height = ph;
+  }
+  pollCtx.drawImage(canvas, 0, 0, pw, ph);
+  const img = pollCtx.getImageData(0, 0, pw, ph);
+  const rgba = new Uint8Array(
+    img.data.buffer,
+    img.data.byteOffset,
+    img.data.byteLength,
+  );
+  return check_turn_state(rgba, pw, ph) as TurnState;
 }
 
 export async function analyzeCanvas(
   canvas: HTMLCanvasElement,
   mode: GameMode,
+  resolveMode?: (detection: BoardDetection, currentMode: GameMode) => GameMode,
 ): Promise<RunAnalysis> {
   await initEngine();
   const { rgba, width, height } = await captureCanvasRgba(canvas);
@@ -128,12 +143,13 @@ export async function analyzeCanvas(
   const detection = detect_only(rgba, width, height) as BoardDetection;
   const t1 = performance.now();
 
+  const effectiveMode = resolveMode ? resolveMode(detection, mode) : mode;
   const tableSets: Tile[][] = detection.table_sets.map((s) =>
     s.tiles.map((t) => t.tile),
   );
   const rack: Tile[] = detection.rack_tiles.map((t) => t.tile);
 
-  const advice = recommend_only(tableSets, rack, mode) as StrategicAdvice;
+  const advice = recommend_only(tableSets, rack, effectiveMode) as StrategicAdvice;
   const t2 = performance.now();
 
   return {

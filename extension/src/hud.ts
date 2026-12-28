@@ -452,7 +452,7 @@ export class SolverHud {
   private settingsOpen = false;
   private editorOpen = false;
   private debugMode = false;
-  private autoMode = false;
+  private autoMode = true;
   private userDragged = false;
 
   private lastAnalysis: RunAnalysis | null = null;
@@ -554,6 +554,12 @@ export class SolverHud {
     return this.mode;
   }
 
+  setMode(mode: GameMode): void {
+    if (this.mode === mode) return;
+    this.mode = mode;
+    this.syncModeButtons();
+  }
+
   getActivePlan(): StrategyPlan | null {
     if (!this.lastAnalysis) return null;
     return this.lastAnalysis.advice.plans[this.selectedPlanIdx] ?? null;
@@ -653,7 +659,7 @@ export class SolverHud {
       const hint = document.createElement("div");
       hint.className = "hint-text";
       hint.textContent =
-        "Press S on your turn to find the best strategic play. Use ← / → to step through arrows on the board.";
+        "Auto-solves when your turn starts (or press S anytime). Use ← / → to step through arrows on the board.";
       this.body.appendChild(hint);
       return;
     }
@@ -855,7 +861,8 @@ export class SolverHud {
 
     const autoBtn = document.createElement("button");
     autoBtn.className = this.autoMode ? "mini-btn active" : "mini-btn";
-    autoBtn.textContent = this.autoMode ? "Auto-scan: On" : "Auto-scan";
+    autoBtn.textContent = this.autoMode ? "Auto-turn: On" : "Auto-turn: Off";
+    autoBtn.title = "Automatically solves once when your green turn ring lights up";
     autoBtn.addEventListener("click", () => {
       this.autoMode = !this.autoMode;
       this.callbacks.onAutoChange(this.autoMode);

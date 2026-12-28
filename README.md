@@ -30,8 +30,9 @@ A ground-up rewrite of the Rummikub assistant for `rummikub-apps.com` — replac
    - Open `chrome://extensions`
    - Enable **Developer mode**
    - Click **Load unpacked** and select `extension/dist/`
-3. Open `https://rummikub-apps.com/`, start a match, and press:
-   - **`S`** — Scan & solve
+3. Open `https://rummikub-apps.com/` and start a match:
+   - **Auto-turn (on by default):** Detects your green avatar turn ring and solves **once** automatically when your turn begins (never interrupts mid-drag, and clears stale overlays automatically when your turn ends). Also auto-switches from **`30pt`** → **`Smart`** once your opening meld is laid down.
+   - **`S`** — Manual scan & solve anytime
    - **`←` / `→`** — Step through live arrows one move at a time
    - **`Esc`** — Clear overlay
 
