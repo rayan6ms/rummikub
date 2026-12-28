@@ -81,6 +81,11 @@ pub fn solve_board(
     let all_table_tiles: Vec<Tile> = table_sets.iter().flatten().copied().collect();
     let total_table_counts = TileCounts::from_tiles(&all_table_tiles);
 
+    // Guard against impossible >2 copies of any tile (e.g. scan glitch or manual typo)
+    if has_deck_overflow(&total_table_counts, &rack_counts) {
+        return unplayable_result(table_sets, rack);
+    }
+
     // Pass 1: ultra-fast score-only solve to find global optimum
     let Some(target_score) = solve_dp_score_only(
         &total_table_counts,
@@ -129,14 +134,15 @@ pub fn solve_board(
 
     // Final single reconstruction pass on ONLY the minimal unlocked sub-board!
     let unlocked_jokers = collect_unlocked_jokers(table_sets, &locked, None, rack);
-    let best_sub_sol = solve_dp(
+    let Some(best_sub_sol) = solve_dp(
         &free_table,
         &rack_counts,
         options.objective,
         false,
         &unlocked_jokers,
-    )
-    .expect("minimal unlocked sub-board must match optimal score");
+    ) else {
+        return unplayable_result(table_sets, rack);
+    };
 
     let mut kept_sets = Vec::new();
     let mut touched_sets = Vec::new();
@@ -241,6 +247,20 @@ pub fn verify_solution(
     }
 
     Ok(())
+}
+
+fn has_deck_overflow(table: &TileCounts, rack: &TileCounts) -> bool {
+    if table.jokers.saturating_add(rack.jokers) > 2 {
+        return true;
+    }
+    for n in 0..13 {
+        for c in 0..4 {
+            if table.counts[n][c].saturating_add(rack.counts[n][c]) > 2 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Divide-and-conquer set locking: locks maximal untouched table sets in O(k log(N/k)) DP calls
@@ -572,5 +592,18 @@ mod tests {
         assert_eq!(advice.plans.len(), 1);
         assert_eq!(advice.plans[0].kind, PlanKind::Win);
         assert!(advice.plans[0].solution.remaining_rack.is_empty());
+    }
+
+    #[test]
+    fn deck_overflow_never_panics_and_returns_unplayable() {
+        // 3 copies of 8_R (impossible in a 106-tile deck, e.g. from a scan glitch or typo)
+        let table = vec![
+            parse_set(&["6_R", "7_R", "8_R"]),
+            parse_set(&["8_R", "8_B", "8_K"]),
+            parse_set(&["8_R", "9_R", "10_R"]),
+        ];
+        let rack = parse_set(&["1_K"]);
+        let res = solve_board(&table, &rack, SolveOptions::default());
+        assert!(!res.playable);
     }
 }

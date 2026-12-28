@@ -5,13 +5,19 @@
   "description": "Real-time Rummikub computer-vision & exact solver overlay powered by Rust + WebAssembly.",
   "content_scripts": [
     {
-      "matches": ["https://rummikub-apps.com/*"],
+      "matches": [
+        "https://rummikub-apps.com/*",
+        "https://www.rummikub-apps.com/*"
+      ],
       "js": ["webgl-hook.js"],
       "run_at": "document_start",
       "world": "MAIN"
     },
     {
-      "matches": ["https://rummikub-apps.com/*"],
+      "matches": [
+        "https://rummikub-apps.com/*",
+        "https://www.rummikub-apps.com/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_idle"
     }
@@ -19,7 +25,10 @@
   "web_accessible_resources": [
     {
       "resources": ["wasm/rummikub_wasm_bg.wasm"],
-      "matches": ["https://rummikub-apps.com/*"]
+      "matches": [
+        "https://rummikub-apps.com/*",
+        "https://www.rummikub-apps.com/*"
+      ]
     }
   ],
   "content_security_policy": {

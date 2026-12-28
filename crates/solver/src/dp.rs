@@ -609,7 +609,7 @@ fn solve_dp_inner(
                 to_groups += 1;
             }
 
-            let real_for_run = eff_table.counts[n][c] + cdec.played_real - to_groups;
+            let real_for_run = eff_table.counts[n][c].min(2) + cdec.played_real - to_groups;
             let mut supply: Vec<Tile> = Vec::with_capacity((real_for_run + cdec.j_run) as usize);
             for _ in 0..real_for_run {
                 supply.push(Tile::Number { color, value: val });

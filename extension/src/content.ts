@@ -30,6 +30,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   const overlay = new CanvasOverlay();
   let lastDetection: BoardDetection | null = null;
   let lastAnalysis: RunAnalysis | null = null;
+  let manualOverride: { tableSets: Tile[][]; rack: Tile[] } | null = null;
   let lastRackCount: number | null = null;
   let busy = false;
   let pollTimer: number | null = null;
@@ -103,6 +104,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       );
       lastDetection = analysis.detection;
       lastAnalysis = analysis;
+      manualOverride = null;
       const primaryPlan = analysis.advice.plans[0] ?? null;
       overlay.render(analysis.detection, primaryPlan);
       hud.renderAnalysis(analysis);
@@ -123,21 +125,27 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     overrideRack?: Tile[],
   ): Promise<void> => {
     if (!lastDetection || !lastAnalysis || busy) return;
+    if (overrideTable && overrideRack) {
+      manualOverride = { tableSets: overrideTable, rack: overrideRack };
+    }
     const tableSets =
-      overrideTable ??
+      manualOverride?.tableSets ??
       lastDetection.table_sets.map((s) => s.tiles.map((t) => t.tile));
     const rack =
-      overrideRack ?? lastDetection.rack_tiles.map((t) => t.tile);
+      manualOverride?.rack ?? lastDetection.rack_tiles.map((t) => t.tile);
     try {
       const { advice, solveMs } = await reRecommendBoard(tableSets, rack, mode);
+      const effectiveDetection: BoardDetection = manualOverride
+        ? { ...lastDetection, warnings: [] }
+        : lastDetection;
       const updated: RunAnalysis = {
-        detection: lastDetection,
+        detection: effectiveDetection,
         advice,
         visionMs: lastAnalysis.visionMs,
         solveMs,
       };
       lastAnalysis = updated;
-      overlay.render(lastDetection, advice.plans[0] ?? null);
+      overlay.render(effectiveDetection, advice.plans[0] ?? null);
       hud.renderAnalysis(updated);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -171,6 +179,9 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
               wasInMatch = false;
               wasMyTurn = false;
               lastRackCount = null;
+              manualOverride = null;
+              userManuallyPickedMode = false;
+              hud.setMode("smart");
               overlay.clear();
               hud.clearResult();
               hud.setCollapsed(true);
@@ -219,6 +230,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       hud.clearResult();
       lastDetection = null;
       lastAnalysis = null;
+      manualOverride = null;
     },
     onModeChange: (mode) => {
       userManuallyPickedMode = true;
@@ -267,6 +279,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       hud.clearResult();
       lastDetection = null;
       lastAnalysis = null;
+      manualOverride = null;
     }
   };
   window.addEventListener("keydown", onKeyDown);
