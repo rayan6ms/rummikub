@@ -328,7 +328,7 @@ export class CanvasOverlay {
           this.drawRackHighlight(srcTile.bbox, det.height);
         } else {
           const srcLetter = touchedLabels.get(tr.from.set_idx) ?? "";
-          this.drawTilePulse(srcTile.bbox, "#f59e0b", srcLetter);
+          this.drawTilePulse(srcTile.bbox, "#22c55e", `${srcLetter}→NEW`);
         }
       }
     }
@@ -463,24 +463,25 @@ export class CanvasOverlay {
       }),
     );
     if (label) {
+      const badgeW = Math.max(18, label.length * 7 + 8);
       const bx = Math.max(2, b.x - 5);
-      const by = Math.max(2, b.y - 10);
+      const by = Math.max(2, b.y - 11);
       this.svg.appendChild(
         el("rect", {
           x: String(bx),
           y: String(by),
-          width: "18",
+          width: String(badgeW),
           height: "18",
           rx: "4",
           fill: color,
         }),
       );
       const txt = el("text", {
-        x: String(bx + 9),
+        x: String(bx + badgeW / 2),
         y: String(by + 13),
         "text-anchor": "middle",
         "font-family": "ui-sans-serif, system-ui, sans-serif",
-        "font-size": "11",
+        "font-size": "10",
         "font-weight": "800",
         fill: "#0d192b",
       });

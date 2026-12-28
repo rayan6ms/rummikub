@@ -55,18 +55,26 @@ export function findGameCanvas(): HTMLCanvasElement | null {
   return best;
 }
 
+const MAX_CAPTURE_WIDTH = 1280;
+
 export function captureCanvasRgba(
   canvas: HTMLCanvasElement,
 ): Promise<{ rgba: Uint8Array; width: number; height: number }> {
   return new Promise((resolve, reject) => {
     requestAnimationFrame(() => {
       try {
-        const width = canvas.width;
-        const height = canvas.height;
-        if (width === 0 || height === 0) {
+        const srcW = canvas.width;
+        const srcH = canvas.height;
+        if (srcW === 0 || srcH === 0) {
           reject(new Error("Game canvas has zero dimensions"));
           return;
         }
+        // Cap capture resolution on 4K / HiDPI Retina displays to keep vision <10ms
+        // while preserving exact aspect ratio (SVG overlay scales via viewBox).
+        const scale = srcW > MAX_CAPTURE_WIDTH ? MAX_CAPTURE_WIDTH / srcW : 1;
+        const width = Math.round(srcW * scale);
+        const height = Math.round(srcH * scale);
+
         if (!scratchCanvas) {
           scratchCanvas = document.createElement("canvas");
           scratchCtx = scratchCanvas.getContext("2d", {

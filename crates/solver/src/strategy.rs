@@ -174,13 +174,39 @@ pub fn recommend_strategies(
                 win_plan.solution.touched_sets.len()
             )
         };
+        let mut plans = vec![win_plan];
+        // If the winning rearrangement is complex (>= 8 drags), also offer a quick 1-set backup
+        // in case the turn clock is almost out!
+        if plans[0].move_plan.total_drags >= 8
+            && let Some(quick) = find_quick_one_set_play(table_sets, rack, true)
+            && !same_move(&plans[0].solution, &quick)
+        {
+            let qp = make_plan(
+                PlanKind::QuickPlay,
+                format!(
+                    "Quick ({} tile{})",
+                    quick.tiles_played,
+                    plural(quick.tiles_played)
+                ),
+                format!(
+                    "Backup if low on time — touches {} set{}",
+                    quick.touched_sets.len(),
+                    plural(quick.touched_sets.len() as u32)
+                ),
+                table_sets,
+                quick,
+            );
+            if qp.move_plan.total_drags < plans[0].move_plan.total_drags {
+                plans.push(qp);
+            }
+        }
         return StrategicAdvice {
             mode,
             playable: true,
             headline: "Winning move!".to_string(),
             tip,
             rack_now,
-            plans: vec![win_plan],
+            plans,
         };
     }
 

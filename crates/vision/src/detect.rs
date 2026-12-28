@@ -1,5 +1,5 @@
 use crate::classify::classify_tile;
-use rummikub_solver::Tile;
+use rummikub_solver::{Tile, TileSet};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,15 @@ pub struct DetectedTile {
     pub bbox: BBox,
     pub confidence: f32,
     pub margin: f32,
+    #[serde(skip, default = "default_alternatives")]
+    pub alternatives: [(Tile, f32); 2],
+}
+
+fn default_alternatives() -> [(Tile, f32); 2] {
+    [
+        (Tile::Joker { color: rummikub_solver::JokerColor::Black }, 0.0),
+        (Tile::Joker { color: rummikub_solver::JokerColor::Black }, 0.0),
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +58,8 @@ pub struct BoardDetection {
     pub is_my_turn: bool,
     pub table_sets: Vec<DetectedSet>,
     pub rack_tiles: Vec<DetectedTile>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Fast (<0.05 ms) check for whether an active match is visible (wooden rack present)
@@ -129,6 +140,7 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
             is_my_turn: false,
             table_sets: Vec::new(),
             rack_tiles: Vec::new(),
+            warnings: Vec::new(),
         };
     }
 
@@ -182,7 +194,8 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
     let mut raw_boxes: Vec<(BBox, usize)> = Vec::new();
 
     let min_tile_h = ((h as f32) * 0.042).max(18.0) as u32;
-    let max_tile_h = ((h as f32) * 0.24).max(80.0) as u32;
+    let max_single_h = ((h as f32) * 0.165).max(58.0) as u32;
+    let max_blob_h = ((h as f32) * 0.34).max(120.0) as u32;
     let min_tile_w = ((min_tile_h as f32) * 0.45) as u32;
 
     for y in y_min..y_max {
@@ -248,7 +261,7 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
 
             let bw = (bx1 - bx0 + 1) as u32;
             let bh = (by1 - by0 + 1) as u32;
-            if bh < min_tile_h || bh > max_tile_h || bw < min_tile_w {
+            if bh < min_tile_h || bh > max_blob_h || bw < min_tile_w {
                 continue;
             }
             let fill = (area as f32) / ((bw as f32) * (bh as f32));
@@ -267,9 +280,33 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
         }
     }
 
-    // 5. Split horizontally merged multi-tile strips into individual tile boxes
-    let mut tile_boxes: Vec<BBox> = Vec::with_capacity(raw_boxes.len() + 16);
+    // 5a. Split vertically stacked multi-row blobs (e.g. 2 rows touching on a dense table or 2-row rack)
+    let mut row_boxes: Vec<BBox> = Vec::with_capacity(raw_boxes.len() + 8);
+    let approx_row_h = ((h as f32) * 0.11).max(32.0);
     for (bbox, _) in raw_boxes {
+        if bbox.h > max_single_h {
+            let rows = ((bbox.h as f32) / approx_row_h).round().clamp(2.0, 3.0) as u32;
+            let vsplits = find_vertical_splits(rgba, width, bbox, rows);
+            for i in 0..rows as usize {
+                let sy0 = vsplits[i];
+                let sy1 = vsplits[i + 1];
+                if sy1 > sy0 + min_tile_h / 2 {
+                    row_boxes.push(BBox {
+                        x: bbox.x,
+                        y: sy0,
+                        w: bbox.w,
+                        h: sy1 - sy0,
+                    });
+                }
+            }
+        } else {
+            row_boxes.push(bbox);
+        }
+    }
+
+    // 5b. Split horizontally merged multi-tile strips into individual tile boxes
+    let mut tile_boxes: Vec<BBox> = Vec::with_capacity(row_boxes.len() + 16);
+    for bbox in row_boxes {
         let ratio = (bbox.w as f32) / (bbox.h as f32);
         if ratio < 0.45 {
             continue;
@@ -313,6 +350,7 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
             bbox,
             confidence: cls.confidence,
             margin: cls.margin,
+            alternatives: cls.alternatives,
         };
         if (bbox.y + bbox.h / 2) >= rack_top_y {
             rack_tiles.push(det);
@@ -322,8 +360,13 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
     }
 
     // 7. Group table tiles into rows and horizontal sets; sort rack tiles by row & x
-    let table_sets = group_table_sets(table_tiles);
+    let mut table_sets = group_table_sets(table_tiles);
     sort_tiles_reading_order(&mut rack_tiles);
+
+    // 8. Grammar-based auto-healing on table sets:
+    //    Every completed set on the table obeys Rummikub grammar, so if a single tile
+    //    had a close runner-up glyph (e.g. 6 vs 8) that makes the set valid, heal it automatically.
+    let warnings = heal_and_validate_table_sets(&mut table_sets, &rack_tiles);
 
     BoardDetection {
         width,
@@ -333,6 +376,7 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
         is_my_turn: turn.is_my_turn,
         table_sets,
         rack_tiles,
+        warnings,
     }
 }
 
@@ -561,4 +605,132 @@ fn union_bbox(tiles: &[DetectedTile]) -> BBox {
         w: x1.saturating_sub(x0),
         h: y1.saturating_sub(y0),
     }
+}
+
+/// Find horizontal seam y-coordinates dividing vertically stacked tile rows.
+fn find_vertical_splits(rgba: &[u8], img_w: u32, bbox: BBox, rows: u32) -> Vec<u32> {
+    let mut splits = Vec::with_capacity(rows as usize + 1);
+    splits.push(bbox.y);
+    let step = (bbox.h as f32) / (rows as f32);
+    let search_rad = (step * 0.16).round().max(2.0) as i32;
+
+    for i in 1..rows {
+        let nominal = (bbox.y as f32 + step * (i as f32)).round() as i32;
+        let mut best_y = nominal;
+        let mut lowest_luma = f32::INFINITY;
+
+        let lo = (nominal - search_rad).max(bbox.y as i32 + 2);
+        let hi = (nominal + search_rad).min((bbox.y + bbox.h) as i32 - 2);
+        for cy in lo..=hi {
+            let mut sum = 0.0f32;
+            let row_off = (cy as usize) * (img_w as usize);
+            for cx in (bbox.x + 2)..(bbox.x + bbox.w - 2) {
+                let off = (row_off + (cx as usize)) * 4;
+                let luma = 0.299 * (rgba[off] as f32)
+                    + 0.587 * (rgba[off + 1] as f32)
+                    + 0.114 * (rgba[off + 2] as f32);
+                sum += luma;
+            }
+            if sum < lowest_luma {
+                lowest_luma = sum;
+                best_y = cy;
+            }
+        }
+        splits.push(best_y as u32);
+    }
+    splits.push(bbox.y + bbox.h);
+    splits
+}
+
+/// Auto-heal single-tile glyph ambiguities on table sets using Rummikub set grammar,
+/// and return user-facing warnings for any remaining invalid sets or deck overflows (>2 copies).
+fn heal_and_validate_table_sets(
+    table_sets: &mut [DetectedSet],
+    rack_tiles: &[DetectedTile],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut invalid_count = 0usize;
+
+    for set in table_sets.iter_mut() {
+        let raw: Vec<Tile> = set.tiles.iter().map(|t| t.tile).collect();
+        if TileSet::try_from_tiles(&raw).is_some() {
+            continue;
+        }
+
+        // Try substituting any single tile with its 2nd or 3rd NCC template candidate
+        let mut best_fix: Option<(usize, Tile, f32)> = None;
+        for (pos, dt) in set.tiles.iter().enumerate() {
+            for &(alt_tile, alt_conf) in &dt.alternatives {
+                if alt_conf < 0.68 {
+                    continue;
+                }
+                let mut trial = raw.clone();
+                trial[pos] = alt_tile;
+                if TileSet::try_from_tiles(&trial).is_some() {
+                    // Prefer the alternative with highest confidence (smallest drop from original)
+                    let score = alt_conf - (dt.confidence - alt_conf) * 0.5;
+                    let take = match best_fix {
+                        None => true,
+                        Some((_, _, best_sc)) => score > best_sc,
+                    };
+                    if take {
+                        best_fix = Some((pos, alt_tile, score));
+                    }
+                }
+            }
+        }
+
+        if let Some((pos, healed_tile, _)) = best_fix {
+            set.tiles[pos].tile = healed_tile;
+        } else {
+            invalid_count += 1;
+        }
+    }
+
+    if invalid_count > 0 {
+        warnings.push(format!(
+            "{invalid_count} table set{} looked incomplete — re-scan once settled or fix in ⚙",
+            if invalid_count == 1 { "" } else { "s" }
+        ));
+    }
+
+    // Check deck multiplicity across table + rack (max 2 copies of any numbered tile, max 2 jokers)
+    let mut counts = [[0u8; 4]; 13];
+    let mut jokers = 0u8;
+    for dt in table_sets
+        .iter()
+        .flat_map(|s| s.tiles.iter())
+        .chain(rack_tiles.iter())
+    {
+        match dt.tile {
+            Tile::Number { color, value } if (1..=13).contains(&value) => {
+                counts[(value - 1) as usize][color as usize] += 1;
+            }
+            Tile::Joker { .. } => {
+                jokers += 1;
+            }
+            _ => {}
+        }
+    }
+    if jokers > 2 {
+        warnings.push(format!(
+            "Scan saw {jokers} jokers (max 2) — press S or fix in ⚙"
+        ));
+    }
+    for (n, row) in counts.iter().enumerate() {
+        for (c, &cnt) in row.iter().enumerate() {
+            if cnt > 2 {
+                let code = Tile::Number {
+                    color: rummikub_solver::Color::ALL[c],
+                    value: (n + 1) as u8,
+                }
+                .code();
+                warnings.push(format!(
+                    "Scan saw {cnt}× {code} (max 2) — press S or fix in ⚙"
+                ));
+            }
+        }
+    }
+
+    warnings
 }

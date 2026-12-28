@@ -35,7 +35,22 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   let pollTimer: number | null = null;
   let settleTimer: number | null = null;
   let wasMyTurn = false;
+  let wasInMatch = false;
   let userManuallyPickedMode = false;
+  let canvasObserver: ResizeObserver | null = null;
+  let observedCanvas: HTMLCanvasElement | null = null;
+
+  const ensureCanvasObserved = (canvas: HTMLCanvasElement): void => {
+    if (observedCanvas === canvas) return;
+    canvasObserver?.disconnect();
+    observedCanvas = canvas;
+    canvasObserver = new ResizeObserver(() => {
+      hud.positionNearCanvas(canvas);
+      overlay.syncRect();
+    });
+    canvasObserver.observe(canvas);
+    hud.positionNearCanvas(canvas);
+  };
 
   const resolveEffectiveMode = (
     detection: BoardDetection,
@@ -80,7 +95,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     try {
       await initEngine(config.wasmUrl);
       overlay.attach(canvas);
-      hud.positionNearCanvas(canvas);
+      ensureCanvasObserved(canvas);
       const analysis = await analyzeCanvas(
         canvas,
         hud.getMode(),
@@ -142,21 +157,31 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     if (!enabled) return;
 
     wasMyTurn = false;
+    wasInMatch = false;
     pollTimer = window.setInterval(() => {
       if (busy) return;
       const canvas = findGameCanvas();
       if (!canvas) return;
+      ensureCanvasObserved(canvas);
 
       void checkCanvasTurnState(canvas)
         .then((turn) => {
           if (!turn.in_match) {
-            if (wasMyTurn) {
+            if (wasInMatch || wasMyTurn) {
+              wasInMatch = false;
               wasMyTurn = false;
               lastRackCount = null;
               overlay.clear();
               hud.clearResult();
+              hud.setCollapsed(true);
             }
             return;
+          }
+
+          if (!wasInMatch) {
+            wasInMatch = true;
+            hud.setCollapsed(false);
+            hud.positionNearCanvas(canvas);
           }
 
           if (turn.is_my_turn && !wasMyTurn) {
@@ -254,7 +279,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
 
   const existingCanvas = findGameCanvas();
   if (existingCanvas) {
-    hud.positionNearCanvas(existingCanvas);
+    ensureCanvasObserved(existingCanvas);
   }
   void initEngine(config.wasmUrl)
     .then(() => {
@@ -272,6 +297,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     },
     destroy: () => {
       setAutoTurn(false);
+      canvasObserver?.disconnect();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", onResize);
       overlay.destroy();

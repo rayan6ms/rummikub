@@ -592,6 +592,11 @@ export class SolverHud {
     }
   }
 
+  setCollapsed(collapsed: boolean): void {
+    this.dock.classList.toggle("collapsed", collapsed);
+    this.collapseBtn.textContent = collapsed ? "+" : "−";
+  }
+
   setBusy(busy: boolean): void {
     this.solveBtn.disabled = busy;
     this.solveBtn.innerHTML = busy
@@ -665,6 +670,25 @@ export class SolverHud {
     }
 
     const { advice, detection } = analysis;
+
+    // Show board-scan warning banner with a 1-click Fix Tiles shortcut if anything looked off
+    if (detection.warnings && detection.warnings.length > 0) {
+      const warnBox = document.createElement("div");
+      warnBox.className = "verdict err";
+      warnBox.innerHTML = `<div class="verdict-title">Check board scan</div><div class="verdict-sub">${escapeHtml(detection.warnings[0])}</div>`;
+      const fixBtn = document.createElement("button");
+      fixBtn.className = "mini-btn active";
+      fixBtn.style.marginTop = "6px";
+      fixBtn.textContent = "Fix Tiles";
+      fixBtn.addEventListener("click", () => {
+        this.settingsOpen = true;
+        this.editorOpen = true;
+        this.settingsBtn.classList.add("active");
+        this.renderBody();
+      });
+      warnBox.appendChild(fixBtn);
+      this.body.appendChild(warnBox);
+    }
 
     if (!advice.playable || advice.plans.length === 0) {
       const box = document.createElement("div");

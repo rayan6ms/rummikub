@@ -41,6 +41,7 @@ export interface BoardDetection {
   is_my_turn: boolean;
   table_sets: DetectedSet[];
   rack_tiles: DetectedTile[];
+  warnings: string[];
 }
 
 export type GameMode = "smart" | "initial_meld" | "endgame";

@@ -6,6 +6,8 @@ pub struct Classification {
     pub tile: Tile,
     pub confidence: f32,
     pub margin: f32,
+    /// Runner-up candidates `(tile, confidence)` used by grammar-based auto-healing on table sets.
+    pub alternatives: [(Tile, f32); 2],
 }
 
 /// Extract a zero-mean, L2-normalized 24x24 glyph vector from an RGBA tile patch.
@@ -198,41 +200,43 @@ pub fn classify_tile(
 ) -> Option<Classification> {
     let (vec, color) = extract_glyph_vector(rgba, img_w, x, y, w, h)?;
 
-    let mut best_num = 0usize;
-    let mut best_score = f32::NEG_INFINITY;
-    let mut second_score = f32::NEG_INFINITY;
-
+    let mut scores: [(usize, f32); 14] = [(0, f32::NEG_INFINITY); 14];
     for (num, tmpl) in GLYPH_TEMPLATES.iter().enumerate() {
         let mut dot = 0.0f32;
         for i in 0..TEMPLATE_LEN {
             dot += vec[i] * tmpl[i];
         }
-        if dot > best_score {
-            second_score = best_score;
-            best_score = dot;
-            best_num = num;
-        } else if dot > second_score {
-            second_score = dot;
-        }
+        scores[num] = (num, dot);
     }
+    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    let tile = if best_num == 0 {
-        let jc = match color {
-            Color::Red | Color::Yellow => JokerColor::Red,
-            Color::Black | Color::Blue => JokerColor::Black,
-        };
-        Tile::Joker { color: jc }
-    } else {
-        Tile::Number {
-            color,
-            value: best_num as u8,
+    let make_tile = |num: usize| -> Tile {
+        if num == 0 {
+            let jc = match color {
+                Color::Red | Color::Yellow => JokerColor::Red,
+                Color::Black | Color::Blue => JokerColor::Black,
+            };
+            Tile::Joker { color: jc }
+        } else {
+            Tile::Number {
+                color,
+                value: num as u8,
+            }
         }
     };
 
+    let (best_num, best_score) = scores[0];
+    let (second_num, second_score) = scores[1];
+    let (third_num, third_score) = scores[2];
+
     Some(Classification {
-        tile,
+        tile: make_tile(best_num),
         confidence: best_score,
         margin: best_score - second_score,
+        alternatives: [
+            (make_tile(second_num), second_score),
+            (make_tile(third_num), third_score),
+        ],
     })
 }
 

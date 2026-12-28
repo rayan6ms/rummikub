@@ -56,6 +56,11 @@ mod tests {
         let (w, h) = img.dimensions();
 
         let det = detect_board(img.as_raw(), w, h);
+        assert!(
+            det.warnings.is_empty(),
+            "expected zero warnings on game.png, got {:?}",
+            det.warnings
+        );
 
         let expected_table: Vec<Vec<&str>> = vec![
             vec!["1_B", "1_Y", "1_R"],
@@ -240,6 +245,7 @@ mod tests {
         let det = detect_board(canvas.as_raw(), w, h);
         assert!(det.in_match);
         assert!(det.is_my_turn);
+        assert!(det.warnings.is_empty(), "warnings: {:?}", det.warnings);
         assert!(
             det.table_sets.is_empty(),
             "empty table should have 0 table sets, got {:?}",
