@@ -105,8 +105,7 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
         }
     }
 
-    // 4. Connected components (4-connected flood fill) to find candidate tile blobs
-    let mut visited = vec![0u8; w * h];
+    // 4. Connected components (4-connected flood fill, marking visited in-place as 2)
     let mut stack: Vec<(usize, usize)> = Vec::with_capacity(1024);
     let mut raw_boxes: Vec<(BBox, usize)> = Vec::new();
 
@@ -117,10 +116,10 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
     for y in y_min..y_max {
         for x in x_min..x_max {
             let idx = y * w + x;
-            if mask[idx] == 0 || visited[idx] != 0 {
+            if mask[idx] != 1 {
                 continue;
             }
-            visited[idx] = 1;
+            mask[idx] = 2;
             stack.clear();
             stack.push((x, y));
 
@@ -147,29 +146,29 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
 
                 if cx > x_min {
                     let ni = cy * w + (cx - 1);
-                    if mask[ni] != 0 && visited[ni] == 0 {
-                        visited[ni] = 1;
+                    if mask[ni] == 1 {
+                        mask[ni] = 2;
                         stack.push((cx - 1, cy));
                     }
                 }
                 if cx + 1 < x_max {
                     let ni = cy * w + (cx + 1);
-                    if mask[ni] != 0 && visited[ni] == 0 {
-                        visited[ni] = 1;
+                    if mask[ni] == 1 {
+                        mask[ni] = 2;
                         stack.push((cx + 1, cy));
                     }
                 }
                 if cy > y_min {
                     let ni = (cy - 1) * w + cx;
-                    if mask[ni] != 0 && visited[ni] == 0 {
-                        visited[ni] = 1;
+                    if mask[ni] == 1 {
+                        mask[ni] = 2;
                         stack.push((cx, cy - 1));
                     }
                 }
                 if cy + 1 < y_max {
                     let ni = (cy + 1) * w + cx;
-                    if mask[ni] != 0 && visited[ni] == 0 {
-                        visited[ni] = 1;
+                    if mask[ni] == 1 {
+                        mask[ni] = 2;
                         stack.push((cx, cy + 1));
                     }
                 }

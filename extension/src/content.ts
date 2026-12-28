@@ -3,11 +3,11 @@ import {
   computeFrameFingerprint,
   findGameCanvas,
   initEngine,
-  reSolveBoard,
+  reRecommendBoard,
 } from "./engine";
 import { SolverHud } from "./hud";
 import { CanvasOverlay } from "./overlay";
-import type { BoardDetection, RunAnalysis, SolveOptions, Tile } from "./types";
+import type { BoardDetection, GameMode, RunAnalysis, Tile } from "./types";
 
 export interface MountConfig {
   wasmUrl?: string;
@@ -15,19 +15,20 @@ export interface MountConfig {
 
 export function mountRummikubAssistant(config: MountConfig = {}): {
   solve: () => Promise<RunAnalysis | null>;
+  selectStep: (stepIdx: number | null) => void;
   destroy: () => void;
 } {
-  // Prevent duplicate mount
   if (document.getElementById("rummikub-v2-hud")) {
     return {
       solve: async () => null,
+      selectStep: () => {},
       destroy: () => {},
     };
   }
 
   const overlay = new CanvasOverlay();
   let lastDetection: BoardDetection | null = null;
-  let lastVisionMs = 0;
+  let lastAnalysis: RunAnalysis | null = null;
   let busy = false;
   let autoTimer: number | null = null;
   let lastFp = "";
@@ -46,10 +47,12 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     try {
       await initEngine(config.wasmUrl);
       overlay.attach(canvas);
-      const analysis = await analyzeCanvas(canvas, hud.getOptions());
+      hud.positionNearCanvas(canvas);
+      const analysis = await analyzeCanvas(canvas, hud.getMode());
       lastDetection = analysis.detection;
-      lastVisionMs = analysis.visionMs;
-      overlay.render(analysis.detection, analysis.solution);
+      lastAnalysis = analysis;
+      const primaryPlan = analysis.advice.plans[0] ?? null;
+      overlay.render(analysis.detection, primaryPlan);
       hud.renderAnalysis(analysis);
       return analysis;
     } catch (err) {
@@ -62,31 +65,31 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     }
   };
 
-  const reSolveLast = async (
-    options: SolveOptions,
+  const reRunMode = async (
+    mode: GameMode,
     overrideTable?: Tile[][],
     overrideRack?: Tile[],
   ): Promise<void> => {
-    if (!lastDetection || busy) return;
+    if (!lastDetection || !lastAnalysis || busy) return;
     const tableSets =
       overrideTable ??
       lastDetection.table_sets.map((s) => s.tiles.map((t) => t.tile));
     const rack =
       overrideRack ?? lastDetection.rack_tiles.map((t) => t.tile);
-
     try {
-      const { solution, solveMs } = await reSolveBoard(tableSets, rack, options);
-      const analysis: RunAnalysis = {
+      const { advice, solveMs } = await reRecommendBoard(tableSets, rack, mode);
+      const updated: RunAnalysis = {
         detection: lastDetection,
-        solution,
-        visionMs: lastVisionMs,
+        advice,
+        visionMs: lastAnalysis.visionMs,
         solveMs,
       };
-      overlay.render(lastDetection, solution);
-      hud.renderAnalysis(analysis);
+      lastAnalysis = updated;
+      overlay.render(lastDetection, advice.plans[0] ?? null);
+      hud.renderAnalysis(updated);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      hud.showError(`Re-solve error: ${msg}`);
+      hud.showError(`Strategy error: ${msg}`);
     }
   };
 
@@ -106,12 +109,10 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       const canvas = findGameCanvas();
       if (!canvas) return;
       const fp = computeFrameFingerprint(canvas);
-      if (!fp) return;
-      if (fp === lastFp) return;
+      if (!fp || fp === lastFp) return;
 
       if (fp === pendingFp) {
         stableCount += 1;
-        // Board remained settled for 2 ticks (~900ms) -> auto-solve!
         if (stableCount >= 2) {
           lastFp = fp;
           stableCount = 0;
@@ -132,9 +133,21 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       overlay.clear();
       hud.clearResult();
       lastDetection = null;
+      lastAnalysis = null;
     },
-    onOptionsChange: (options) => {
-      void reSolveLast(options);
+    onModeChange: (mode) => {
+      void reRunMode(mode);
+    },
+    onSelectPlan: (planIdx) => {
+      if (!lastDetection || !lastAnalysis) return;
+      const plan = lastAnalysis.advice.plans[planIdx] ?? null;
+      overlay.render(lastDetection, plan);
+    },
+    onSelectStep: (stepIdx) => {
+      overlay.setActiveStep(stepIdx);
+    },
+    onHoverStep: (stepIdx) => {
+      overlay.setHoveredStep(stepIdx);
     },
     onDebugChange: (enabled) => {
       overlay.setDebugMode(enabled);
@@ -142,11 +155,8 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     onAutoChange: (enabled) => {
       setAutoMode(enabled);
     },
-    onHoverSet: (setIdx) => {
-      overlay.setHoveredSet(setIdx);
-    },
     onManualBoardApply: (tableSets, rack) => {
-      void reSolveLast(hud.getOptions(), tableSets, rack);
+      void reRunMode(hud.getMode(), tableSets, rack);
     },
   });
 
@@ -154,28 +164,56 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
     if (e.code === "KeyS") {
       e.preventDefault();
       void runSolve();
+    } else if (e.code === "ArrowRight" && lastAnalysis?.advice.playable) {
+      e.preventDefault();
+      const step = hud.stepBy(1);
+      overlay.setActiveStep(step);
+    } else if (e.code === "ArrowLeft" && lastAnalysis?.advice.playable) {
+      e.preventDefault();
+      const step = hud.stepBy(-1);
+      overlay.setActiveStep(step);
+    } else if (e.code === "Escape") {
+      overlay.clear();
+      hud.clearResult();
+      lastDetection = null;
+      lastAnalysis = null;
     }
   };
   window.addEventListener("keydown", onKeyDown);
 
-  // Pre-warm WASM silently in background
+  const onResize = () => {
+    const c = findGameCanvas();
+    if (c) hud.positionNearCanvas(c);
+  };
+  window.addEventListener("resize", onResize, { passive: true });
+
+  // Position cleanly if canvas already exists, and pre-warm WASM silently
+  const existingCanvas = findGameCanvas();
+  if (existingCanvas) {
+    hud.positionNearCanvas(existingCanvas);
+  }
   void initEngine(config.wasmUrl).catch(() => {});
 
   return {
     solve: runSolve,
+    selectStep: (stepIdx: number | null) => {
+      hud.setActiveStep(stepIdx);
+      overlay.setActiveStep(stepIdx);
+    },
     destroy: () => {
       setAutoMode(false);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
       overlay.destroy();
       hud.destroy();
     },
   };
 }
 
-// Auto-mount on rummikub-apps.com (or when loaded as a Chrome extension content script)
 if (
   typeof window !== "undefined" &&
   !(window as unknown as { __RUMMIKUB_MANUAL_MOUNT__?: boolean })
@@ -184,7 +222,6 @@ if (
   mountRummikubAssistant();
 }
 
-// Expose manual mount hook for local verification harness
 (
   window as unknown as {
     mountRummikubAssistant?: typeof mountRummikubAssistant;

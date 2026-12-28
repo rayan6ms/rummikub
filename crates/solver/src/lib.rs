@@ -1,7 +1,14 @@
 pub mod dp;
+pub mod plan;
+pub mod strategy;
 pub mod types;
 
-use crate::dp::{solve_dp, solve_dp_score_only, TileCounts};
+use crate::dp::{solve_dp, solve_dp_score_only, Score, TileCounts};
+pub use crate::plan::{compile_move_plan, MovePlan, MoveStep, TileSource, TileTransfer};
+pub use crate::strategy::{
+    evaluate_rack, recommend_strategies, GameMode, PlanKind, RackHealth, StrategicAdvice,
+    StrategyPlan,
+};
 pub use crate::types::{Color, JokerColor, Objective, SolveOptions, SolveResult, Tile, TileSet};
 
 /// Solve a Rummikub board state given the existing grouped table sets and the player's rack.
@@ -98,39 +105,26 @@ pub fn solve_board(
     let mut free_table = total_table_counts;
 
     if options.minimize_disruption && !table_sets.is_empty() {
-        // Fast path: check if ALL valid table sets can stay untouched (pure rack play!)
-        let all_valid = parsed_table.iter().all(Option::is_some);
-        if all_valid
-            && solve_dp_score_only(
-                &TileCounts::default(),
-                &rack_counts,
-                options.objective,
-                false,
-            ) == Some(target_score)
-        {
-            locked.fill(true);
-            free_table = TileCounts::default();
-        } else {
-            // Try locking longer valid sets first (keeping big runs intact is most helpful)
-            let mut order: Vec<usize> = (0..table_sets.len())
-                .filter(|&i| parsed_table[i].is_some())
-                .collect();
-            order.sort_by(|&a, &b| table_sets[b].len().cmp(&table_sets[a].len()));
+        let set_counts: Vec<TileCounts> = table_sets
+            .iter()
+            .map(|s| TileCounts::from_tiles(s))
+            .collect();
 
-            for idx in order {
-                let set_counts = TileCounts::from_tiles(&table_sets[idx]);
-                if !free_table.sub_counts(&set_counts) {
-                    continue;
-                }
-                if solve_dp_score_only(&free_table, &rack_counts, options.objective, false)
-                    == Some(target_score)
-                {
-                    locked[idx] = true;
-                } else {
-                    free_table.add_counts(&set_counts);
-                }
-            }
-        }
+        // Order longer valid sets first so big runs stay intact whenever possible
+        let mut order: Vec<usize> = (0..table_sets.len())
+            .filter(|&i| parsed_table[i].is_some())
+            .collect();
+        order.sort_by(|&a, &b| table_sets[b].len().cmp(&table_sets[a].len()));
+
+        lock_sets_batch(
+            &order,
+            &set_counts,
+            &mut free_table,
+            &mut locked,
+            &rack_counts,
+            options.objective,
+            target_score,
+        );
     }
 
     // Final single reconstruction pass on ONLY the minimal unlocked sub-board!
@@ -249,6 +243,59 @@ pub fn verify_solution(
     Ok(())
 }
 
+/// Divide-and-conquer set locking: locks maximal untouched table sets in O(k log(N/k)) DP calls
+/// instead of O(N) sequential calls, keeping large blocks untouched in a single probe.
+fn lock_sets_batch(
+    candidates: &[usize],
+    set_counts: &[TileCounts],
+    free_table: &mut TileCounts,
+    locked: &mut [bool],
+    rack_counts: &TileCounts,
+    objective: Objective,
+    target_score: Score,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let mut trial = *free_table;
+    let mut ok = true;
+    for &idx in candidates {
+        if !trial.sub_counts(&set_counts[idx]) {
+            ok = false;
+            break;
+        }
+    }
+    if ok && solve_dp_score_only(&trial, rack_counts, objective, false) == Some(target_score) {
+        *free_table = trial;
+        for &idx in candidates {
+            locked[idx] = true;
+        }
+        return;
+    }
+    if candidates.len() == 1 {
+        return;
+    }
+    let mid = candidates.len() / 2;
+    lock_sets_batch(
+        &candidates[..mid],
+        set_counts,
+        free_table,
+        locked,
+        rack_counts,
+        objective,
+        target_score,
+    );
+    lock_sets_batch(
+        &candidates[mid..],
+        set_counts,
+        free_table,
+        locked,
+        rack_counts,
+        objective,
+        target_score,
+    );
+}
+
 fn unplayable_result(table_sets: &[Vec<Tile>], rack: &[Tile]) -> SolveResult {
     let kept_sets: Vec<usize> = (0..table_sets.len()).collect();
     let full_table: Vec<TileSet> = table_sets
@@ -294,7 +341,7 @@ fn collect_unlocked_jokers(
     out
 }
 
-fn split_rack(rack: &[Tile], played_real: &[[u8; 4]; 13], jokers_played: u8) -> (Vec<Tile>, Vec<Tile>) {
+pub(crate) fn split_rack(rack: &[Tile], played_real: &[[u8; 4]; 13], jokers_played: u8) -> (Vec<Tile>, Vec<Tile>) {
     let mut need_real = *played_real;
     let mut need_jokers = jokers_played;
     let mut played = Vec::new();
@@ -463,5 +510,67 @@ mod tests {
         assert!(res_im.playable);
         assert_eq!(res_im.points_played, 39);
         assert!(verify_solution(&[], &rack, &res_im, opts).is_ok());
+    }
+
+    #[test]
+    fn move_plan_anchors_extended_set_with_single_drag() {
+        let table = vec![
+            parse_set(&["6_R", "7_R", "8_R"]),
+            parse_set(&["10_K", "10_B", "10_Y"]),
+        ];
+        let rack = parse_set(&["5_R", "1_K"]);
+        let res = solve_board(&table, &rack, SolveOptions::default());
+        let plan = compile_move_plan(&table, &res);
+
+        assert_eq!(plan.total_drags, 1);
+        assert!(plan.dissolved_sets.is_empty());
+        assert_eq!(plan.steps.len(), 1);
+        match &plan.steps[0] {
+            MoveStep::ModifySet {
+                anchor_set_idx,
+                removed,
+                added,
+                ..
+            } => {
+                assert_eq!(*anchor_set_idx, 0);
+                assert!(removed.is_empty());
+                assert_eq!(added.len(), 1);
+                assert_eq!(added[0].from, TileSource::Rack);
+                assert_eq!(added[0].tile, Tile::parse("5_R").unwrap());
+            }
+            other => panic!("expected ModifySet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn smart_strategy_holds_joker_when_gain_is_only_one_tile_but_endgame_dumps_it() {
+        let table = vec![parse_set(&["5_R", "6_R", "7_R"])];
+        // Rack: 8_R can extend table cleanly; 0_K would only add +1 extra tile (not a win since 1_K remains)
+        let rack = parse_set(&["8_R", "0_K", "1_K", "2_B"]);
+
+        let smart = recommend_strategies(&table, &rack, GameMode::Smart);
+        assert!(smart.playable);
+        assert_eq!(smart.plans[0].kind, PlanKind::HoldJoker);
+        assert_eq!(smart.plans[0].solution.jokers_played, 0);
+        assert_eq!(smart.plans[0].solution.tiles_played, 1);
+        // Alternate plan offers spending the joker
+        assert!(smart.plans.iter().any(|p| p.kind == PlanKind::UseJoker));
+
+        // In Endgame mode, dumping the -30pt joker is prioritized!
+        let endgame = recommend_strategies(&table, &rack, GameMode::Endgame);
+        assert!(endgame.playable);
+        assert_eq!(endgame.plans[0].kind, PlanKind::MaxPoints);
+        assert_eq!(endgame.plans[0].solution.jokers_played, 1);
+    }
+
+    #[test]
+    fn winning_move_always_ranks_first_even_with_joker() {
+        let table = vec![parse_set(&["5_R", "6_R", "7_R"])];
+        let rack = parse_set(&["8_R", "0_K"]);
+        let advice = recommend_strategies(&table, &rack, GameMode::Smart);
+        assert!(advice.playable);
+        assert_eq!(advice.plans.len(), 1);
+        assert_eq!(advice.plans[0].kind, PlanKind::Win);
+        assert!(advice.plans[0].solution.remaining_rack.is_empty());
     }
 }

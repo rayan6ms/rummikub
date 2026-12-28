@@ -7,19 +7,22 @@ import {
 } from "./types";
 import type {
   BoardDetection,
-  Objective,
+  GameMode,
+  MoveStep,
   RunAnalysis,
-  SolveOptions,
+  StrategyPlan,
   Tile,
 } from "./types";
 
 export interface HudCallbacks {
   onSolve: () => void;
   onClear: () => void;
-  onOptionsChange: (options: SolveOptions) => void;
+  onModeChange: (mode: GameMode) => void;
+  onSelectPlan: (planIdx: number) => void;
+  onSelectStep: (stepIdx: number | null) => void;
+  onHoverStep: (stepIdx: number | null) => void;
   onDebugChange: (enabled: boolean) => void;
   onAutoChange: (enabled: boolean) => void;
-  onHoverSet: (setIdx: number | null) => void;
   onManualBoardApply: (tableSets: Tile[][], rack: Tile[]) => void;
 }
 
@@ -27,325 +30,434 @@ const HUD_STYLES = `
 :host {
   all: initial;
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  color: #f1f5f9;
+  color: #f5f1e8;
 }
 * { box-sizing: border-box; }
-.panel {
+
+.dock {
   position: fixed;
-  top: 14px;
-  right: 14px;
-  width: 348px;
-  max-height: calc(100vh - 28px);
+  top: 16px;
+  right: 16px;
+  width: 304px;
+  max-height: calc(100vh - 32px);
   display: flex;
   flex-direction: column;
-  background: rgba(15, 23, 42, 0.92);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  border-radius: 14px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48);
+  background: #0d192b;
+  border: 1px solid rgba(235, 226, 208, 0.16);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
   z-index: 2147483645;
   overflow: hidden;
   user-select: none;
 }
-.panel.collapsed {
+.dock.collapsed {
   width: auto;
+  border-radius: 999px;
 }
-.header {
+
+.topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px;
-  background: rgba(30, 41, 59, 0.72);
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  gap: 5px;
+  padding: 7px 8px;
+  background: #13233b;
+  border-bottom: 1px solid rgba(235, 226, 208, 0.10);
   cursor: grab;
 }
-.header:active { cursor: grabbing; }
-.title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.topbar:active { cursor: grabbing; }
+.dock.collapsed .topbar {
+  border-bottom: none;
+  padding: 6px 8px;
 }
-.dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #10b981;
-  box-shadow: 0 0 8px rgba(16, 185, 129, 0.7);
+
+.mode-seg {
+  display: inline-flex;
+  background: #091220;
+  border: 1px solid rgba(235, 226, 208, 0.12);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
 }
-.title {
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
+.dock.collapsed .mode-seg { display: none; }
+.mode-btn {
+  border: none;
+  background: transparent;
+  color: #8fa4bf;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 6px;
+  border-radius: 5px;
+  cursor: pointer;
 }
-.badge {
-  font-size: 10px;
-  font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: rgba(56, 189, 248, 0.16);
-  color: #7dd3fc;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+.mode-btn:hover { color: #f5f1e8; }
+.mode-btn.active {
+  background: #1f3554;
+  color: #f5f1e8;
 }
-.header-btns {
+
+.top-actions {
   display: flex;
   align-items: center;
   gap: 4px;
 }
-.icon-btn {
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  background: rgba(15, 23, 42, 0.55);
-  color: #cbd5e1;
+.solve-btn {
+  border: none;
   border-radius: 7px;
-  padding: 4px 8px;
-  font-size: 11px;
-  font-weight: 600;
+  padding: 5px 10px;
+  background: #e9dec8;
+  color: #0d192b;
+  font-size: 12px;
+  font-weight: 800;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.solve-btn:hover { background: #f6efe0; }
+.solve-btn:disabled { opacity: 0.6; cursor: wait; }
+.kbd {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(13, 25, 43, 0.14);
+  font-family: ui-monospace, monospace;
+}
+
+.icon-btn {
+  width: 26px;
+  height: 26px;
+  border: 1px solid rgba(235, 226, 208, 0.14);
+  background: transparent;
+  color: #9fb0c7;
+  border-radius: 7px;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .icon-btn:hover {
-  background: rgba(51, 65, 85, 0.85);
-  color: #ffffff;
+  background: rgba(235, 226, 208, 0.08);
+  color: #f5f1e8;
 }
+.icon-btn.active {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fcd34d;
+}
+
 .body {
-  padding: 10px 12px;
+  padding: 10px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 9px;
   scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+  scrollbar-color: rgba(235, 226, 208, 0.22) transparent;
 }
-.body::-webkit-scrollbar { width: 6px; }
-.body::-webkit-scrollbar-track { background: transparent; }
-.body::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.35);
-  border-radius: 999px;
-}
-.panel.collapsed .body { display: none; }
-.actions {
-  display: flex;
-  gap: 6px;
-}
-.solve-btn {
-  flex: 1;
-  border: none;
+.dock.collapsed .body { display: none; }
+
+.verdict {
+  padding: 9px 11px;
   border-radius: 9px;
-  padding: 9px 12px;
-  background: linear-gradient(135deg, #10b981, #059669);
-  color: #022c22;
-  font-size: 13px;
+  background: #13233b;
+  border: 1px solid rgba(235, 226, 208, 0.12);
+}
+.verdict.win {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(251, 191, 36, 0.48);
+}
+.verdict.play {
+  background: rgba(34, 197, 94, 0.10);
+  border-color: rgba(34, 197, 94, 0.34);
+}
+.verdict.draw {
+  background: rgba(148, 163, 184, 0.08);
+  border-color: rgba(148, 163, 184, 0.2);
+}
+.verdict.err {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.36);
+}
+.verdict-title {
+  font-size: 14px;
   font-weight: 800;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  transition: transform 0.08s ease, filter 0.12s ease;
+  color: #faf6ee;
+  letter-spacing: -0.01em;
 }
-.solve-btn:hover { filter: brightness(1.07); }
-.solve-btn:active { transform: scale(0.985); }
-.solve-btn:disabled { opacity: 0.6; cursor: wait; }
-.kbd {
-  font-size: 10px;
-  font-weight: 700;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(2, 44, 34, 0.22);
-  color: #022c22;
-  font-family: ui-monospace, monospace;
+.verdict.win .verdict-title { color: #fde68a; }
+.verdict-sub {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.38;
+  color: #b4c4d8;
 }
-.toggles {
+
+.plan-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 4px;
 }
-.chip-toggle {
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  background: rgba(30, 41, 59, 0.55);
-  color: #94a3b8;
+.plan-tab {
+  border: 1px solid rgba(235, 226, 208, 0.14);
+  background: #091220;
+  color: #9fb0c7;
   border-radius: 7px;
-  padding: 4px 8px;
+  padding: 5px 8px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 700;
   cursor: pointer;
 }
-.chip-toggle.active {
-  background: rgba(56, 189, 248, 0.18);
-  border-color: rgba(56, 189, 248, 0.55);
-  color: #e0f2fe;
+.plan-tab:hover { color: #f5f1e8; }
+.plan-tab.active {
+  background: #e9dec8;
+  border-color: #e9dec8;
+  color: #0d192b;
 }
-.chip-toggle.active-amber {
-  background: rgba(245, 158, 11, 0.2);
-  border-color: rgba(245, 158, 11, 0.6);
-  color: #fef3c7;
-}
-.metrics {
+
+.step-nav {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: #94a3b8;
-  background: rgba(2, 6, 23, 0.45);
-  border: 1px solid rgba(148, 163, 184, 0.12);
-  border-radius: 8px;
-  padding: 6px 9px;
-}
-.metrics strong { color: #e2e8f0; }
-.section {
-  display: flex;
-  flex-direction: column;
   gap: 6px;
 }
-.section-title {
+.step-nav-label {
   font-size: 10px;
   font-weight: 800;
-  text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: #94a3b8;
+  text-transform: uppercase;
+  color: #8fa4bf;
+}
+.stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.step-btn {
+  border: 1px solid rgba(235, 226, 208, 0.14);
+  background: #13233b;
+  color: #dce6f2;
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.step-btn:hover { background: #1c3252; }
+.step-btn.active {
+  background: #f59e0b;
+  border-color: #f59e0b;
+  color: #0d192b;
+}
+
+.steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.step-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: #13233b;
+  border: 1px solid rgba(235, 226, 208, 0.10);
+  cursor: pointer;
+  transition: border-color 0.1s ease, background 0.1s ease;
+}
+.step-card:hover {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: #172b47;
+}
+.step-card.active {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.13);
+}
+.step-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #e6dfd0;
 }
+.step-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.num-pill {
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  background: rgba(235, 226, 208, 0.14);
+  color: #f5f1e8;
+  font-size: 10px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.step-card.active .num-pill {
+  background: #f59e0b;
+  color: #0d192b;
+}
+.set-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #f59e0b;
+  color: #0d192b;
+  font-size: 10px;
+  font-weight: 900;
+}
+.set-tag.new {
+  background: #22c55e;
+  color: #052e16;
+}
+.step-meta {
+  font-size: 10px;
+  color: #9fb0c7;
+  font-weight: 600;
+}
+
 .tile-row {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
   align-items: center;
 }
+.tile-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
 .tile-chip {
   min-width: 24px;
   height: 29px;
   padding: 0 4px;
-  border-radius: 5px;
-  background: linear-gradient(180deg, #f7f4ec 0%, #e5dfd1 100%);
-  border: 1px solid #c5bcae;
-  box-shadow: 0 2px 0 #9f9687;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #f7f3ea 0%, #e7e0d0 100%);
+  border: 1px solid #c9c0b0;
+  box-shadow: 0 2px 0 #9f9686;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-size: 13px;
   font-weight: 900;
   line-height: 1;
-  position: relative;
 }
 .tile-chip.from-rack {
-  box-shadow: 0 0 0 2px #10b981, 0 2px 6px rgba(16, 185, 129, 0.45);
+  box-shadow: 0 0 0 2px #22c55e, 0 2px 4px rgba(34, 197, 94, 0.35);
 }
-.tile-k { color: #111827; }
-.tile-b { color: #1d4ed8; }
-.tile-y { color: #ea580c; }
-.tile-r { color: #dc2626; }
-.sets-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
+.tile-chip.from-table {
+  box-shadow: 0 0 0 2px #f59e0b;
 }
-.set-card {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 7px;
-  border-radius: 8px;
-  background: rgba(30, 41, 59, 0.56);
-  border: 1px solid rgba(148, 163, 184, 0.14);
+.tile-k { color: #161616; }
+.tile-b { color: #1356d6; }
+.tile-y { color: #e07000; }
+.tile-r { color: #cc1f1f; }
+
+.src-tag {
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
 }
-.set-card.touched {
-  cursor: pointer;
-  border-color: rgba(245, 158, 11, 0.35);
+.src-tag.rack {
+  background: rgba(34, 197, 94, 0.22);
+  color: #86efac;
 }
-.set-card.touched:hover {
-  background: rgba(245, 158, 11, 0.16);
-  border-color: rgba(245, 158, 11, 0.75);
-}
-.set-letter {
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
-  background: #f59e0b;
-  color: #0f172a;
-  font-size: 11px;
-  font-weight: 900;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-.banner {
-  border-radius: 9px;
-  padding: 10px 12px;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.4;
-}
-.banner.ok {
-  background: rgba(16, 185, 129, 0.14);
-  border: 1px solid rgba(16, 185, 129, 0.38);
-  color: #a7f3d0;
-}
-.banner.warn {
-  background: rgba(245, 158, 11, 0.14);
-  border: 1px solid rgba(245, 158, 11, 0.38);
-  color: #fde68a;
-}
-.banner.err {
-  background: rgba(239, 68, 68, 0.14);
-  border: 1px solid rgba(239, 68, 68, 0.4);
-  color: #fecaca;
-}
-.editor-box {
+
+.settings-drawer {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   padding: 8px;
   border-radius: 8px;
-  background: rgba(2, 6, 23, 0.5);
-  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: #091220;
+  border: 1px solid rgba(235, 226, 208, 0.12);
+}
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #b4c4d8;
+}
+.settings-btns {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.mini-btn {
+  border: 1px solid rgba(235, 226, 208, 0.16);
+  background: #13233b;
+  color: #dce6f2;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mini-btn.active {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
 }
 .editor-input {
   width: 100%;
-  background: rgba(15, 23, 42, 0.9);
-  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: #0d192b;
+  border: 1px solid rgba(235, 226, 208, 0.18);
   border-radius: 6px;
-  color: #f8fafc;
+  color: #f5f1e8;
   font-family: ui-monospace, monospace;
   font-size: 11px;
-  padding: 6px 8px;
+  padding: 6px 7px;
   resize: vertical;
 }
-.editor-hint {
-  font-size: 10px;
-  color: #94a3b8;
+.hint-text {
+  font-size: 11px;
+  color: #8fa4bf;
+  line-height: 1.4;
 }
 `;
 
 export class SolverHud {
   private readonly host: HTMLDivElement;
   private readonly shadow: ShadowRoot;
-  private readonly panel: HTMLDivElement;
+  private readonly dock: HTMLDivElement;
   private readonly body: HTMLDivElement;
   private readonly solveBtn: HTMLButtonElement;
-  private readonly metricsEl: HTMLDivElement;
-  private readonly contentEl: HTMLDivElement;
+  private readonly settingsBtn: HTMLButtonElement;
+  private readonly collapseBtn: HTMLButtonElement;
+  private readonly modeBtns: Map<GameMode, HTMLButtonElement> = new Map();
 
-  private options: SolveOptions = {
-    objective: "max_tiles",
-    initial_meld: false,
-    minimize_disruption: true,
-  };
+  private readonly callbacks: HudCallbacks;
+  private mode: GameMode = "smart";
+  private settingsOpen = false;
+  private editorOpen = false;
   private debugMode = false;
   private autoMode = false;
-  private editorOpen = false;
-  private lastDetection: BoardDetection | null = null;
-  private readonly callbacks: HudCallbacks;
+  private userDragged = false;
 
-  private btnObj: HTMLButtonElement;
-  private btnMeld: HTMLButtonElement;
-  private btnMinDiff: HTMLButtonElement;
-  private btnAuto: HTMLButtonElement;
-  private btnDebug: HTMLButtonElement;
-  private btnCollapse: HTMLButtonElement;
+  private lastAnalysis: RunAnalysis | null = null;
+  private selectedPlanIdx = 0;
+  private activeStepIdx: number | null = null;
 
   constructor(callbacks: HudCallbacks) {
     this.callbacks = callbacks;
@@ -357,394 +469,484 @@ export class SolverHud {
     style.textContent = HUD_STYLES;
     this.shadow.appendChild(style);
 
-    this.panel = document.createElement("div");
-    this.panel.className = "panel";
-    this.shadow.appendChild(this.panel);
+    this.dock = document.createElement("div");
+    this.dock.className = "dock";
+    this.shadow.appendChild(this.dock);
 
-    // Header (draggable)
-    const header = document.createElement("div");
-    header.className = "header";
-    header.innerHTML = `
-      <div class="title-wrap">
-        <span class="dot"></span>
-        <span class="title">Rummikub Solver</span>
-        <span class="badge">WASM v2</span>
-      </div>
-    `;
-    const headerBtns = document.createElement("div");
-    headerBtns.className = "header-btns";
+    // Top bar
+    const topbar = document.createElement("div");
+    topbar.className = "topbar";
 
-    const clearBtn = document.createElement("button");
-    clearBtn.className = "icon-btn";
-    clearBtn.textContent = "Clear";
-    clearBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      this.callbacks.onClear();
-    });
-
-    this.btnCollapse = document.createElement("button");
-    this.btnCollapse.className = "icon-btn";
-    this.btnCollapse.textContent = "−";
-    this.btnCollapse.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const collapsed = this.panel.classList.toggle("collapsed");
-      this.btnCollapse.textContent = collapsed ? "+" : "−";
-    });
-
-    headerBtns.append(clearBtn, this.btnCollapse);
-    header.appendChild(headerBtns);
-    this.panel.appendChild(header);
-    this.enableDrag(header);
-
-    // Body
-    this.body = document.createElement("div");
-    this.body.className = "body";
-    this.panel.appendChild(this.body);
+    const modeSeg = document.createElement("div");
+    modeSeg.className = "mode-seg";
+    const modes: [GameMode, string, string][] = [
+      ["smart", "Smart", "Balanced winning play — holds jokers unless decisive"],
+      ["initial_meld", "30pt", "Opening turn — 30-point initial meld from rack"],
+      ["endgame", "Endgame", "Opponent low — dump heavy deadwood & jokers now"],
+    ];
+    for (const [m, label, title] of modes) {
+      const btn = document.createElement("button");
+      btn.className = m === this.mode ? "mode-btn active" : "mode-btn";
+      btn.textContent = label;
+      btn.title = title;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (this.mode === m) return;
+        this.mode = m;
+        this.syncModeButtons();
+        this.callbacks.onModeChange(m);
+      });
+      this.modeBtns.set(m, btn);
+      modeSeg.appendChild(btn);
+    }
 
     const actions = document.createElement("div");
-    actions.className = "actions";
+    actions.className = "top-actions";
+
     this.solveBtn = document.createElement("button");
     this.solveBtn.className = "solve-btn";
-    this.solveBtn.innerHTML = `Solve Board <span class="kbd">S</span>`;
-    this.solveBtn.addEventListener("click", () => this.callbacks.onSolve());
-    actions.appendChild(this.solveBtn);
-    this.body.appendChild(actions);
-
-    // Toggles
-    const toggles = document.createElement("div");
-    toggles.className = "toggles";
-
-    this.btnObj = this.makeToggle("Max Tiles", true, () => {
-      const next: Objective =
-        this.options.objective === "max_tiles" ? "max_points" : "max_tiles";
-      this.options = { ...this.options, objective: next };
-      this.syncToggleVisuals();
-      this.callbacks.onOptionsChange(this.options);
+    this.solveBtn.innerHTML = `Solve <span class="kbd">S</span>`;
+    this.solveBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.dock.classList.remove("collapsed");
+      this.collapseBtn.textContent = "−";
+      this.callbacks.onSolve();
     });
 
-    this.btnMeld = this.makeToggle("30pt Meld", false, () => {
-      this.options = {
-        ...this.options,
-        initial_meld: !this.options.initial_meld,
-      };
-      this.syncToggleVisuals();
-      this.callbacks.onOptionsChange(this.options);
+    this.settingsBtn = document.createElement("button");
+    this.settingsBtn.className = "icon-btn";
+    this.settingsBtn.textContent = "⚙";
+    this.settingsBtn.title = "Tools & board editor";
+    this.settingsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.settingsOpen = !this.settingsOpen;
+      this.settingsBtn.classList.toggle("active", this.settingsOpen);
+      this.renderBody();
     });
 
-    this.btnMinDiff = this.makeToggle("Min Diff", true, () => {
-      this.options = {
-        ...this.options,
-        minimize_disruption: !this.options.minimize_disruption,
-      };
-      this.syncToggleVisuals();
-      this.callbacks.onOptionsChange(this.options);
+    this.collapseBtn = document.createElement("button");
+    this.collapseBtn.className = "icon-btn";
+    this.collapseBtn.textContent = "−";
+    this.collapseBtn.title = "Collapse / Clear (Esc)";
+    this.collapseBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const collapsed = this.dock.classList.toggle("collapsed");
+      this.collapseBtn.textContent = collapsed ? "+" : "−";
+      if (collapsed) {
+        this.callbacks.onClear();
+      }
     });
 
-    this.btnAuto = this.makeToggle("Auto", false, () => {
-      this.autoMode = !this.autoMode;
-      this.syncToggleVisuals();
-      this.callbacks.onAutoChange(this.autoMode);
-    });
+    actions.append(this.solveBtn, this.settingsBtn, this.collapseBtn);
+    topbar.append(modeSeg, actions);
+    this.dock.appendChild(topbar);
+    this.enableDrag(topbar);
 
-    this.btnDebug = this.makeToggle("Debug CV", false, () => {
-      this.debugMode = !this.debugMode;
-      this.syncToggleVisuals();
-      this.callbacks.onDebugChange(this.debugMode);
-    });
+    this.body = document.createElement("div");
+    this.body.className = "body";
+    this.dock.appendChild(this.body);
 
-    toggles.append(
-      this.btnObj,
-      this.btnMeld,
-      this.btnMinDiff,
-      this.btnAuto,
-      this.btnDebug,
-    );
-    this.body.appendChild(toggles);
-
-    this.metricsEl = document.createElement("div");
-    this.metricsEl.className = "metrics";
-    this.metricsEl.innerHTML = `<span>Ready</span><span>Press <strong>S</strong> to scan</span>`;
-    this.body.appendChild(this.metricsEl);
-
-    this.contentEl = document.createElement("div");
-    this.contentEl.className = "section";
-    this.body.appendChild(this.contentEl);
-
-    this.syncToggleVisuals();
+    this.renderBody();
     document.documentElement.appendChild(this.host);
   }
 
-  getOptions(): SolveOptions {
-    return { ...this.options };
+  getMode(): GameMode {
+    return this.mode;
+  }
+
+  getActivePlan(): StrategyPlan | null {
+    if (!this.lastAnalysis) return null;
+    return this.lastAnalysis.advice.plans[this.selectedPlanIdx] ?? null;
+  }
+
+  getActiveStep(): number | null {
+    return this.activeStepIdx;
+  }
+
+  /** Position cleanly outside the game canvas whenever viewport margin allows. */
+  positionNearCanvas(canvas: HTMLCanvasElement): void {
+    if (this.userDragged) return;
+    const rect = canvas.getBoundingClientRect();
+    const dockW = 304;
+    const rightSpace = window.innerWidth - rect.right;
+    const leftSpace = rect.left;
+
+    if (rightSpace >= dockW + 20) {
+      this.dock.style.left = `${Math.round(rect.right + 12)}px`;
+      this.dock.style.top = `${Math.max(12, Math.round(rect.top))}px`;
+      this.dock.style.right = "auto";
+    } else if (leftSpace >= dockW + 20) {
+      this.dock.style.left = `${Math.round(rect.left - dockW - 12)}px`;
+      this.dock.style.top = `${Math.max(12, Math.round(rect.top))}px`;
+      this.dock.style.right = "auto";
+    } else {
+      this.dock.style.left = "auto";
+      this.dock.style.right = "12px";
+      this.dock.style.top = "12px";
+    }
   }
 
   setBusy(busy: boolean): void {
     this.solveBtn.disabled = busy;
     this.solveBtn.innerHTML = busy
-      ? "Solving…"
-      : `Solve Board <span class="kbd">S</span>`;
+      ? "…"
+      : `Solve <span class="kbd">S</span>`;
+  }
+
+  setActiveStep(stepIdx: number | null): void {
+    this.activeStepIdx = stepIdx;
+    this.renderBody();
+  }
+
+  stepBy(delta: number): number | null {
+    const plan = this.getActivePlan();
+    if (!plan || plan.move_plan.steps.length === 0) return null;
+    const len = plan.move_plan.steps.length;
+    if (this.activeStepIdx === null) {
+      this.activeStepIdx = delta > 0 ? 0 : len - 1;
+    } else {
+      const next = this.activeStepIdx + delta;
+      if (next < 0 || next >= len) {
+        this.activeStepIdx = null;
+      } else {
+        this.activeStepIdx = next;
+      }
+    }
+    this.renderBody();
+    return this.activeStepIdx;
   }
 
   showError(message: string): void {
-    this.contentEl.innerHTML = `<div class="banner err">${escapeHtml(message)}</div>`;
+    this.lastAnalysis = null;
+    this.body.innerHTML = `<div class="verdict err"><div class="verdict-title">Couldn't scan board</div><div class="verdict-sub">${escapeHtml(message)}</div></div>`;
   }
 
   clearResult(): void {
-    this.lastDetection = null;
-    this.metricsEl.innerHTML = `<span>Cleared</span><span>Press <strong>S</strong> to scan</span>`;
-    this.contentEl.replaceChildren();
+    this.lastAnalysis = null;
+    this.selectedPlanIdx = 0;
+    this.activeStepIdx = null;
+    this.renderBody();
   }
 
   renderAnalysis(analysis: RunAnalysis): void {
-    this.lastDetection = analysis.detection;
-    const { detection, solution, visionMs, solveMs } = analysis;
-    const totalTable = detection.table_sets.length;
-    const keptText = solution.playable
-      ? `${solution.kept_sets.length}/${totalTable} kept`
-      : `${detection.rack_tiles.length} rack`;
-
-    this.metricsEl.innerHTML = `
-      <span>CV <strong>${visionMs.toFixed(1)}ms</strong> · Solve <strong>${solveMs.toFixed(1)}ms</strong></span>
-      <span><strong>${keptText}</strong></span>
-    `;
-
-    this.contentEl.replaceChildren();
-
-    if (!solution.playable) {
-      const msg = this.options.initial_meld
-        ? "No valid 30-point initial meld found on your rack — draw a tile."
-        : "No playable move found — draw a tile.";
-      const banner = document.createElement("div");
-      banner.className = "banner warn";
-      banner.textContent = msg;
-      this.contentEl.appendChild(banner);
-    } else {
-      const winning = solution.remaining_rack.length === 0;
-      const summary = document.createElement("div");
-      summary.className = "banner ok";
-      summary.textContent = winning
-        ? `Winning move! Play all ${solution.tiles_played} rack tiles (${solution.points_played} pts).`
-        : `Play ${solution.tiles_played} tile${solution.tiles_played === 1 ? "" : "s"} (${solution.points_played} pts) · touch ${solution.touched_sets.length} table set${solution.touched_sets.length === 1 ? "" : "s"}.`;
-      this.contentEl.appendChild(summary);
-
-      // 1. Play from rack
-      const rackSec = document.createElement("div");
-      rackSec.className = "section";
-      rackSec.innerHTML = `<div class="section-title"><span>Play From Rack</span><span>${solution.played_from_rack.length} tiles</span></div>`;
-      const rackRow = document.createElement("div");
-      rackRow.className = "tile-row";
-      for (const t of solution.played_from_rack) {
-        rackRow.appendChild(makeTileChip(t, true));
-      }
-      rackSec.appendChild(rackRow);
-      this.contentEl.appendChild(rackSec);
-
-      // 2. Touched table sets (if any)
-      if (solution.touched_sets.length > 0) {
-        const touchedSec = document.createElement("div");
-        touchedSec.className = "section";
-        touchedSec.innerHTML = `<div class="section-title"><span>Rearrange Table Sets</span><span>hover to locate</span></div>`;
-        const grid = document.createElement("div");
-        grid.className = "sets-grid";
-        solution.touched_sets.forEach((setIdx, order) => {
-          const detSet = detection.table_sets[setIdx];
-          if (!detSet) return;
-          const card = document.createElement("div");
-          card.className = "set-card touched";
-          card.addEventListener("mouseenter", () =>
-            this.callbacks.onHoverSet(setIdx),
-          );
-          card.addEventListener("mouseleave", () =>
-            this.callbacks.onHoverSet(null),
-          );
-
-          const letter = document.createElement("span");
-          letter.className = "set-letter";
-          letter.textContent = setLetter(order);
-          card.appendChild(letter);
-
-          const row = document.createElement("div");
-          row.className = "tile-row";
-          for (const dt of detSet.tiles) {
-            row.appendChild(makeTileChip(dt.tile, false));
-          }
-          card.appendChild(row);
-          grid.appendChild(card);
-        });
-        touchedSec.appendChild(grid);
-        this.contentEl.appendChild(touchedSec);
-      }
-
-      // 3. Resulting new sets (highlighting which tiles came from rack!)
-      const rackBudget = new Map<string, number>();
-      for (const t of solution.played_from_rack) {
-        const c = tileCode(t);
-        rackBudget.set(c, (rackBudget.get(c) ?? 0) + 1);
-      }
-
-      const newSec = document.createElement("div");
-      newSec.className = "section";
-      newSec.innerHTML = `<div class="section-title"><span>Build These Sets</span><span>green = from rack</span></div>`;
-      const newGrid = document.createElement("div");
-      newGrid.className = "sets-grid";
-      for (const set of solution.new_sets) {
-        const card = document.createElement("div");
-        card.className = "set-card";
-        const row = document.createElement("div");
-        row.className = "tile-row";
-        for (const t of set.tiles) {
-          const c = tileCode(t);
-          const rem = rackBudget.get(c) ?? 0;
-          const fromRack = rem > 0;
-          if (fromRack) rackBudget.set(c, rem - 1);
-          row.appendChild(makeTileChip(t, fromRack));
-        }
-        card.appendChild(row);
-        newGrid.appendChild(card);
-      }
-      newSec.appendChild(newGrid);
-      this.contentEl.appendChild(newSec);
-    }
-
-    // 4. Collapsible manual correction drawer
-    this.appendEditorSection();
+    this.lastAnalysis = analysis;
+    this.selectedPlanIdx = 0;
+    this.activeStepIdx = null;
+    this.dock.classList.remove("collapsed");
+    this.collapseBtn.textContent = "−";
+    this.renderBody();
   }
 
   destroy(): void {
     this.host.remove();
   }
 
-  private appendEditorSection(): void {
-    const det = this.lastDetection;
-    if (!det) return;
+  private renderBody(): void {
+    this.body.replaceChildren();
 
-    const wrap = document.createElement("div");
-    wrap.className = "section";
+    if (this.settingsOpen) {
+      this.body.appendChild(this.buildSettingsDrawer());
+    }
 
-    const toggleBtn = document.createElement("button");
-    toggleBtn.className = "icon-btn";
-    toggleBtn.textContent = this.editorOpen
-      ? "Hide Board Editor"
-      : `Edit Detected Board (${det.table_sets.reduce((a, s) => a + s.tiles.length, 0)} table · ${det.rack_tiles.length} rack)`;
-    toggleBtn.addEventListener("click", () => {
-      this.editorOpen = !this.editorOpen;
-      if (this.lastDetection) {
-        // Re-render only editor visibility
-        wrap.replaceWith(this.buildEditorWrapper(det));
+    const analysis = this.lastAnalysis;
+    if (!analysis) {
+      const hint = document.createElement("div");
+      hint.className = "hint-text";
+      hint.textContent =
+        "Press S on your turn to find the best strategic play. Use ← / → to step through arrows on the board.";
+      this.body.appendChild(hint);
+      return;
+    }
+
+    const { advice, detection } = analysis;
+
+    if (!advice.playable || advice.plans.length === 0) {
+      const box = document.createElement("div");
+      box.className = "verdict draw";
+      box.innerHTML = `<div class="verdict-title">${escapeHtml(advice.headline)}</div><div class="verdict-sub">${escapeHtml(advice.tip)}</div>`;
+      this.body.appendChild(box);
+      return;
+    }
+
+    const plan = advice.plans[this.selectedPlanIdx] ?? advice.plans[0];
+    const isWin = plan.kind === "win";
+
+    // 1. Verdict banner
+    const verdict = document.createElement("div");
+    verdict.className = `verdict ${isWin ? "win" : "play"}`;
+    const titleText =
+      this.selectedPlanIdx === 0 ? advice.headline : plan.label;
+    const subText =
+      this.selectedPlanIdx === 0
+        ? advice.tip
+        : `${plan.reason} · ${plan.move_plan.total_drags} drag${plan.move_plan.total_drags === 1 ? "" : "s"} · ${plan.rack_after.deadwood_points} pts left`;
+    verdict.innerHTML = `<div class="verdict-title">${escapeHtml(titleText)}</div><div class="verdict-sub">${escapeHtml(subText)}</div>`;
+    this.body.appendChild(verdict);
+
+    // 2. Plan switcher tabs (only when >1 genuinely distinct strategy exists)
+    if (advice.plans.length > 1) {
+      const tabs = document.createElement("div");
+      tabs.className = "plan-tabs";
+      advice.plans.forEach((p, idx) => {
+        const btn = document.createElement("button");
+        btn.className =
+          idx === this.selectedPlanIdx ? "plan-tab active" : "plan-tab";
+        btn.textContent = p.label;
+        btn.addEventListener("click", () => {
+          if (this.selectedPlanIdx === idx) return;
+          this.selectedPlanIdx = idx;
+          this.activeStepIdx = null;
+          this.callbacks.onSelectPlan(idx);
+          this.renderBody();
+        });
+        tabs.appendChild(btn);
+      });
+      this.body.appendChild(tabs);
+    }
+
+    // 3. Step-by-step navigation + interactive step cards
+    const steps = plan.move_plan.steps;
+    const touchedLabels = new Map<number, string>();
+    plan.solution.touched_sets.forEach((setIdx, order) => {
+      touchedLabels.set(setIdx, setLetter(order));
+    });
+
+    if (steps.length > 0) {
+      const nav = document.createElement("div");
+      nav.className = "step-nav";
+      const lbl = document.createElement("span");
+      lbl.className = "step-nav-label";
+      lbl.textContent =
+        this.activeStepIdx === null
+          ? `Steps (${steps.length})`
+          : `Step ${this.activeStepIdx + 1} of ${steps.length}`;
+
+      const stepper = document.createElement("div");
+      stepper.className = "stepper";
+
+      const allBtn = document.createElement("button");
+      allBtn.className =
+        this.activeStepIdx === null ? "step-btn active" : "step-btn";
+      allBtn.textContent = "All";
+      allBtn.addEventListener("click", () => {
+        this.activeStepIdx = null;
+        this.callbacks.onSelectStep(null);
+        this.renderBody();
+      });
+
+      const prevBtn = document.createElement("button");
+      prevBtn.className = "step-btn";
+      prevBtn.textContent = "←";
+      prevBtn.title = "Previous step (Left arrow)";
+      prevBtn.addEventListener("click", () => {
+        const next = this.stepBy(-1);
+        this.callbacks.onSelectStep(next);
+      });
+
+      const nextBtn = document.createElement("button");
+      nextBtn.className = "step-btn";
+      nextBtn.textContent = "→";
+      nextBtn.title = "Next step (Right arrow)";
+      nextBtn.addEventListener("click", () => {
+        const next = this.stepBy(1);
+        this.callbacks.onSelectStep(next);
+      });
+
+      stepper.append(allBtn, prevBtn, nextBtn);
+      nav.append(lbl, stepper);
+      this.body.appendChild(nav);
+
+      const list = document.createElement("div");
+      list.className = "steps-list";
+      steps.forEach((step, idx) => {
+        list.appendChild(this.buildStepCard(step, idx, touchedLabels, detection));
+      });
+      this.body.appendChild(list);
+    }
+  }
+
+  private buildStepCard(
+    step: MoveStep,
+    idx: number,
+    touchedLabels: Map<number, string>,
+    _detection: BoardDetection,
+  ): HTMLDivElement {
+    const card = document.createElement("div");
+    card.className =
+      this.activeStepIdx === idx ? "step-card active" : "step-card";
+    card.addEventListener("click", () => {
+      const next = this.activeStepIdx === idx ? null : idx;
+      this.activeStepIdx = next;
+      this.callbacks.onSelectStep(next);
+      this.renderBody();
+    });
+    card.addEventListener("mouseenter", () => {
+      this.callbacks.onHoverStep(idx);
+    });
+    card.addEventListener("mouseleave", () => {
+      this.callbacks.onHoverStep(null);
+    });
+
+    const head = document.createElement("div");
+    head.className = "step-head";
+
+    const row = document.createElement("div");
+    row.className = "tile-row";
+
+    if (step.kind === "modify_set") {
+      const letter = touchedLabels.get(step.anchor_set_idx) ?? "?";
+      head.innerHTML = `
+        <span class="step-num"><span class="num-pill">${idx + 1}</span> Edit <span class="set-tag">${letter}</span></span>
+        <span class="step-meta">+${step.added.length}${step.removed.length > 0 ? ` / −${step.removed.length}` : ""}</span>
+      `;
+
+      // Map incoming tiles so we badge only the newly added tiles inside the resulting set
+      const incoming = step.added.slice();
+      for (const tile of step.after.tiles) {
+        const matchIdx = incoming.findIndex(
+          (tr) =>
+            tileCode(tr.tile) === tileCode(tile) ||
+            (tr.tile.kind === "joker" && tile.kind === "joker"),
+        );
+        if (matchIdx >= 0) {
+          const [tr] = incoming.splice(matchIdx, 1);
+          const srcLabel =
+            tr.from.kind === "rack"
+              ? "Rack"
+              : touchedLabels.get(tr.from.set_idx) ?? "?";
+          row.appendChild(
+            makeTileWithTag(tile, tr.from.kind === "rack" ? "rack" : "table", srcLabel),
+          );
+        } else {
+          row.appendChild(makeTileWithTag(tile, "kept", null));
+        }
       }
-    });
-    wrap.appendChild(toggleBtn);
+    } else {
+      head.innerHTML = `
+        <span class="step-num"><span class="num-pill">${idx + 1}</span> <span class="set-tag new">New</span></span>
+        <span class="step-meta">${step.transfers.length} tiles</span>
+      `;
 
-    if (this.editorOpen) {
-      wrap.appendChild(this.buildEditorBox(det));
+      for (const tr of step.transfers) {
+        const srcLabel =
+          tr.from.kind === "rack"
+            ? "Rack"
+            : touchedLabels.get(tr.from.set_idx) ?? "?";
+        row.appendChild(
+          makeTileWithTag(
+            tr.tile,
+            tr.from.kind === "rack" ? "rack" : "table",
+            srcLabel,
+          ),
+        );
+      }
     }
-    this.contentEl.appendChild(wrap);
+
+    card.append(head, row);
+    return card;
   }
 
-  private buildEditorWrapper(det: BoardDetection): HTMLDivElement {
-    const wrap = document.createElement("div");
-    wrap.className = "section";
-    const toggleBtn = document.createElement("button");
-    toggleBtn.className = "icon-btn";
-    toggleBtn.textContent = this.editorOpen
-      ? "Hide Board Editor"
-      : `Edit Detected Board (${det.table_sets.reduce((a, s) => a + s.tiles.length, 0)} table · ${det.rack_tiles.length} rack)`;
-    toggleBtn.addEventListener("click", () => {
-      this.editorOpen = !this.editorOpen;
-      wrap.replaceWith(this.buildEditorWrapper(det));
+  private buildSettingsDrawer(): HTMLDivElement {
+    const drawer = document.createElement("div");
+    drawer.className = "settings-drawer";
+
+    const btns = document.createElement("div");
+    btns.className = "settings-btns";
+
+    const autoBtn = document.createElement("button");
+    autoBtn.className = this.autoMode ? "mini-btn active" : "mini-btn";
+    autoBtn.textContent = this.autoMode ? "Auto-scan: On" : "Auto-scan";
+    autoBtn.addEventListener("click", () => {
+      this.autoMode = !this.autoMode;
+      this.callbacks.onAutoChange(this.autoMode);
+      this.renderBody();
     });
-    wrap.appendChild(toggleBtn);
-    if (this.editorOpen) {
-      wrap.appendChild(this.buildEditorBox(det));
+
+    const dbgBtn = document.createElement("button");
+    dbgBtn.className = this.debugMode ? "mini-btn active" : "mini-btn";
+    dbgBtn.textContent = "CV Boxes";
+    dbgBtn.addEventListener("click", () => {
+      this.debugMode = !this.debugMode;
+      this.callbacks.onDebugChange(this.debugMode);
+      this.renderBody();
+    });
+
+    const clearBtn = document.createElement("button");
+    clearBtn.className = "mini-btn";
+    clearBtn.textContent = "Clear";
+    clearBtn.addEventListener("click", () => {
+      this.callbacks.onClear();
+    });
+
+    btns.append(autoBtn, dbgBtn, clearBtn);
+
+    if (this.lastAnalysis) {
+      const editBtn = document.createElement("button");
+      editBtn.className = this.editorOpen ? "mini-btn active" : "mini-btn";
+      editBtn.textContent = "Fix Tiles";
+      editBtn.addEventListener("click", () => {
+        this.editorOpen = !this.editorOpen;
+        this.renderBody();
+      });
+      btns.append(editBtn);
     }
-    return wrap;
-  }
 
-  private buildEditorBox(det: BoardDetection): HTMLDivElement {
-    const box = document.createElement("div");
-    box.className = "editor-box";
+    drawer.appendChild(btns);
 
-    const tableText = det.table_sets
-      .map((s) => s.tiles.map((t) => tileCode(t.tile)).join(" "))
-      .join("\n");
-    const rackText = det.rack_tiles.map((t) => tileCode(t.tile)).join(" ");
+    if (this.lastAnalysis) {
+      const stats = document.createElement("div");
+      stats.className = "settings-row";
+      const det = this.lastAnalysis.detection;
+      const totalTable = det.table_sets.reduce((a, s) => a + s.tiles.length, 0);
+      stats.textContent = `Detected ${totalTable} table · ${det.rack_tiles.length} rack (${this.lastAnalysis.visionMs.toFixed(1)}ms CV · ${this.lastAnalysis.solveMs.toFixed(1)}ms solve)`;
+      drawer.appendChild(stats);
 
-    const tableLabel = document.createElement("div");
-    tableLabel.className = "editor-hint";
-    tableLabel.textContent = "Table sets (one set per line, e.g. 6_R 7_R 8_R, 0_K/0_R for jokers):";
+      if (this.editorOpen) {
+        const tableInput = document.createElement("textarea");
+        tableInput.className = "editor-input";
+        tableInput.rows = 4;
+        tableInput.value = det.table_sets
+          .map((s) => s.tiles.map((t) => tileCode(t.tile)).join(" "))
+          .join("\n");
 
-    const tableInput = document.createElement("textarea");
-    tableInput.className = "editor-input";
-    tableInput.rows = 5;
-    tableInput.value = tableText;
+        const rackInput = document.createElement("input");
+        rackInput.className = "editor-input";
+        rackInput.type = "text";
+        rackInput.value = det.rack_tiles.map((t) => tileCode(t.tile)).join(" ");
 
-    const rackLabel = document.createElement("div");
-    rackLabel.className = "editor-hint";
-    rackLabel.textContent = "Rack tiles (space separated):";
-
-    const rackInput = document.createElement("input");
-    rackInput.className = "editor-input";
-    rackInput.type = "text";
-    rackInput.value = rackText;
-
-    const applyBtn = document.createElement("button");
-    applyBtn.className = "icon-btn";
-    applyBtn.textContent = "Re-solve Edited Board";
-    applyBtn.addEventListener("click", () => {
-      const parsedTable: Tile[][] = tableInput.value
-        .split("\n")
-        .map((line) =>
-          line
+        const applyBtn = document.createElement("button");
+        applyBtn.className = "mini-btn active";
+        applyBtn.textContent = "Re-solve Edited Board";
+        applyBtn.addEventListener("click", () => {
+          const parsedTable: Tile[][] = tableInput.value
+            .split("\n")
+            .map((line) =>
+              line
+                .trim()
+                .split(/\s+/)
+                .map(parseTileCode)
+                .filter((t): t is Tile => t !== null),
+            )
+            .filter((s) => s.length > 0);
+          const parsedRack: Tile[] = rackInput.value
             .trim()
             .split(/\s+/)
             .map(parseTileCode)
-            .filter((t): t is Tile => t !== null),
-        )
-        .filter((s) => s.length > 0);
-      const parsedRack: Tile[] = rackInput.value
-        .trim()
-        .split(/\s+/)
-        .map(parseTileCode)
-        .filter((t): t is Tile => t !== null);
-      this.callbacks.onManualBoardApply(parsedTable, parsedRack);
-    });
+            .filter((t): t is Tile => t !== null);
+          this.callbacks.onManualBoardApply(parsedTable, parsedRack);
+        });
 
-    box.append(tableLabel, tableInput, rackLabel, rackInput, applyBtn);
-    return box;
+        drawer.append(tableInput, rackInput, applyBtn);
+      }
+    }
+
+    return drawer;
   }
 
-  private makeToggle(
-    label: string,
-    active: boolean,
-    onClick: () => void,
-  ): HTMLButtonElement {
-    const btn = document.createElement("button");
-    btn.className = active ? "chip-toggle active" : "chip-toggle";
-    btn.textContent = label;
-    btn.addEventListener("click", onClick);
-    return btn;
-  }
-
-  private syncToggleVisuals(): void {
-    this.btnObj.textContent =
-      this.options.objective === "max_tiles" ? "Max Tiles" : "Max Points";
-    this.btnObj.className = "chip-toggle active";
-
-    this.btnMeld.className = this.options.initial_meld
-      ? "chip-toggle active-amber"
-      : "chip-toggle";
-
-    this.btnMinDiff.className = this.options.minimize_disruption
-      ? "chip-toggle active"
-      : "chip-toggle";
-
-    this.btnAuto.className = this.autoMode
-      ? "chip-toggle active"
-      : "chip-toggle";
-
-    this.btnDebug.className = this.debugMode
-      ? "chip-toggle active-amber"
-      : "chip-toggle";
+  private syncModeButtons(): void {
+    for (const [m, btn] of this.modeBtns.entries()) {
+      btn.classList.toggle("active", m === this.mode);
+    }
   }
 
   private enableDrag(handle: HTMLElement): void {
@@ -755,21 +957,28 @@ export class SolverHud {
     handle.addEventListener("pointerdown", (e) => {
       if ((e.target as HTMLElement).closest("button")) return;
       dragging = true;
-      const rect = this.panel.getBoundingClientRect();
+      this.userDragged = true;
+      const rect = this.dock.getBoundingClientRect();
       offsetX = e.clientX - rect.left;
       offsetY = e.clientY - rect.top;
-      this.panel.style.left = `${rect.left}px`;
-      this.panel.style.top = `${rect.top}px`;
-      this.panel.style.right = "auto";
+      this.dock.style.left = `${rect.left}px`;
+      this.dock.style.top = `${rect.top}px`;
+      this.dock.style.right = "auto";
       handle.setPointerCapture(e.pointerId);
     });
 
     handle.addEventListener("pointermove", (e) => {
       if (!dragging) return;
-      const x = Math.max(8, Math.min(window.innerWidth - 80, e.clientX - offsetX));
-      const y = Math.max(8, Math.min(window.innerHeight - 50, e.clientY - offsetY));
-      this.panel.style.left = `${x}px`;
-      this.panel.style.top = `${y}px`;
+      const x = Math.max(
+        8,
+        Math.min(window.innerWidth - 80, e.clientX - offsetX),
+      );
+      const y = Math.max(
+        8,
+        Math.min(window.innerHeight - 44, e.clientY - offsetY),
+      );
+      this.dock.style.left = `${x}px`;
+      this.dock.style.top = `${y}px`;
     });
 
     handle.addEventListener("pointerup", (e) => {
@@ -780,12 +989,33 @@ export class SolverHud {
   }
 }
 
-function makeTileChip(tile: Tile, fromRack: boolean): HTMLSpanElement {
+function makeTileWithTag(
+  tile: Tile,
+  origin: "kept" | "rack" | "table",
+  tagText: string | null,
+): HTMLSpanElement {
+  const wrap = document.createElement("span");
+  wrap.className = "tile-wrap";
+
   const chip = document.createElement("span");
-  chip.className = `tile-chip ${tileColorClass(tile)}${fromRack ? " from-rack" : ""}`;
+  const originClass =
+    origin === "rack"
+      ? " from-rack"
+      : origin === "table"
+        ? " from-table"
+        : "";
+  chip.className = `tile-chip ${tileColorClass(tile)}${originClass}`;
   chip.textContent = tileLabel(tile);
   chip.title = tileCode(tile);
-  return chip;
+  wrap.appendChild(chip);
+
+  if (tagText) {
+    const tag = document.createElement("span");
+    tag.className = origin === "rack" ? "src-tag rack" : "src-tag";
+    tag.textContent = tagText;
+    wrap.appendChild(tag);
+  }
+  return wrap;
 }
 
 function escapeHtml(s: string): string {

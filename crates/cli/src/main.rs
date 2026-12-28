@@ -1,5 +1,8 @@
 use image::{Rgba, RgbaImage};
-use rummikub_solver::{solve_board, verify_solution, Objective, SolveOptions, Tile};
+use rummikub_solver::{
+    recommend_strategies, solve_board, verify_solution, GameMode, MoveStep, Objective,
+    SolveOptions, Tile, TileSource,
+};
 use rummikub_vision::{detect_board, extract_glyph_vector, BBox, TEMPLATE_LEN};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -224,43 +227,96 @@ fn cmd_analyze(img_path: &str, debug_out: Option<&str>, initial_meld: bool, obje
         .collect();
     let rack: Vec<Tile> = det.rack_tiles.iter().map(|t| t.tile).collect();
 
-    let opts = SolveOptions {
-        objective,
-        initial_meld,
-        minimize_disruption: true,
+    let mode = if initial_meld {
+        GameMode::InitialMeld
+    } else if objective == Objective::MaxPoints {
+        GameMode::Endgame
+    } else {
+        GameMode::Smart
     };
     let t_sol = Instant::now();
-    let sol = solve_board(&table_sets, &rack, opts);
+    let advice = recommend_strategies(&table_sets, &rack, mode);
     let sol_ms = t_sol.elapsed().as_secs_f64() * 1000.0;
-    let ver = verify_solution(&table_sets, &rack, &sol, opts);
 
     println!(
-        "\nSolve: {:.2} ms | playable={} | tiles_played={} | points={} | kept_sets={}/{} | verified={}",
-        sol_ms,
-        sol.playable,
-        sol.tiles_played,
-        sol.points_played,
-        sol.kept_sets.len(),
-        table_sets.len(),
-        ver.is_ok()
+        "\nStrategy ({:?}): {:.2} ms | {} | {}",
+        mode, sol_ms, advice.headline, advice.tip
     );
-    if sol.playable {
+    for (pi, plan) in advice.plans.iter().enumerate() {
+        let sol = &plan.solution;
         println!(
-            "  Play from rack: {:?}",
-            sol.played_from_rack.iter().map(|t| t.code()).collect::<Vec<_>>()
+            "\n  Plan #{}: [{}] {} ({} drags, {}/{} sets kept)",
+            pi + 1,
+            plan.label,
+            plan.reason,
+            plan.move_plan.total_drags,
+            sol.kept_sets.len(),
+            table_sets.len()
         );
-        println!("  Touched table sets: {:?}", sol.touched_sets);
-        for (i, s) in sol.new_sets.iter().enumerate() {
-            let codes: Vec<String> = s.tiles().iter().map(|t| t.code()).collect();
-            println!("  New set {i}: [{}]", codes.join(", "));
+        for (si, step) in plan.move_plan.steps.iter().enumerate() {
+            match step {
+                MoveStep::ModifySet {
+                    anchor_set_idx,
+                    after,
+                    removed,
+                    added,
+                    ..
+                } => {
+                    let add_str: Vec<String> = added
+                        .iter()
+                        .map(|t| match t.from {
+                            TileSource::Rack => format!("{}(rack)", t.tile.code()),
+                            TileSource::TableSet { set_idx } => {
+                                format!("{}(set {})", t.tile.code(), set_idx)
+                            }
+                        })
+                        .collect();
+                    let rem_str: Vec<String> = removed.iter().map(|t| t.code()).collect();
+                    let after_str: Vec<String> =
+                        after.tiles().iter().map(|t| t.code()).collect();
+                    println!(
+                        "    Step {}: Edit set {:2} -> [{}]  (add: [{}], pull out: [{}])",
+                        si + 1,
+                        anchor_set_idx,
+                        after_str.join(" "),
+                        add_str.join(", "),
+                        rem_str.join(", ")
+                    );
+                }
+                MoveStep::CreateSet { after, transfers } => {
+                    let src_str: Vec<String> = transfers
+                        .iter()
+                        .map(|t| match t.from {
+                            TileSource::Rack => format!("{}(rack)", t.tile.code()),
+                            TileSource::TableSet { set_idx } => {
+                                format!("{}(set {})", t.tile.code(), set_idx)
+                            }
+                        })
+                        .collect();
+                    let after_str: Vec<String> =
+                        after.tiles().iter().map(|t| t.code()).collect();
+                    println!(
+                        "    Step {}: New set  -> [{}]  (from: {})",
+                        si + 1,
+                        after_str.join(" "),
+                        src_str.join(", ")
+                    );
+                }
+            }
         }
     }
+
+    let touched_sets: Vec<usize> = advice
+        .plans
+        .first()
+        .map(|p| p.solution.touched_sets.clone())
+        .unwrap_or_default();
 
     if let Some(out_path) = debug_out {
         let mut vis_img = img.clone();
         draw_hline(&mut vis_img, det.rack_top_y, Rgba([0, 220, 255, 255]));
         for (i, set) in det.table_sets.iter().enumerate() {
-            let is_touched = sol.touched_sets.contains(&i);
+            let is_touched = touched_sets.contains(&i);
             let col = if is_touched {
                 Rgba([255, 180, 0, 255])
             } else {

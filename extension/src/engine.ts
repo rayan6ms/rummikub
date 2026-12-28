@@ -1,9 +1,12 @@
-import initWasm, { detect_only, solve_only } from "./wasm-pkg/rummikub_wasm.js";
+import initWasm, {
+  detect_only,
+  recommend_only,
+} from "./wasm-pkg/rummikub_wasm.js";
 import type {
   BoardDetection,
+  GameMode,
   RunAnalysis,
-  SolveOptions,
-  SolveResult,
+  StrategicAdvice,
   Tile,
 } from "./types";
 
@@ -94,9 +97,6 @@ export function captureCanvasRgba(
   });
 }
 
-/**
- * Compute a lightweight perceptual fingerprint of the canvas for auto-solve settle detection.
- */
 export function computeFrameFingerprint(canvas: HTMLCanvasElement): string {
   if (!thumbCanvas) {
     thumbCanvas = document.createElement("canvas");
@@ -108,9 +108,9 @@ export function computeFrameFingerprint(canvas: HTMLCanvasElement): string {
   thumbCtx.drawImage(canvas, 0, 0, 24, 14);
   const data = thumbCtx.getImageData(0, 0, 24, 14).data;
   let hash = 2166136261;
-  // Quantize to 4-bit channels so minor anti-aliasing/shimmer does not trigger false diffs
   for (let i = 0; i < data.length; i += 4) {
-    const q = ((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4);
+    const q =
+      ((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4);
     hash ^= q;
     hash = Math.imul(hash, 16777619);
   }
@@ -119,7 +119,7 @@ export function computeFrameFingerprint(canvas: HTMLCanvasElement): string {
 
 export async function analyzeCanvas(
   canvas: HTMLCanvasElement,
-  options: SolveOptions,
+  mode: GameMode,
 ): Promise<RunAnalysis> {
   await initEngine();
   const { rgba, width, height } = await captureCanvasRgba(canvas);
@@ -133,25 +133,25 @@ export async function analyzeCanvas(
   );
   const rack: Tile[] = detection.rack_tiles.map((t) => t.tile);
 
-  const solution = solve_only(tableSets, rack, options) as SolveResult;
+  const advice = recommend_only(tableSets, rack, mode) as StrategicAdvice;
   const t2 = performance.now();
 
   return {
     detection,
-    solution,
+    advice,
     visionMs: t1 - t0,
     solveMs: t2 - t1,
   };
 }
 
-export async function reSolveBoard(
+export async function reRecommendBoard(
   tableSets: Tile[][],
   rack: Tile[],
-  options: SolveOptions,
-): Promise<{ solution: SolveResult; solveMs: number }> {
+  mode: GameMode,
+): Promise<{ advice: StrategicAdvice; solveMs: number }> {
   await initEngine();
   const t0 = performance.now();
-  const solution = solve_only(tableSets, rack, options) as SolveResult;
+  const advice = recommend_only(tableSets, rack, mode) as StrategicAdvice;
   const t1 = performance.now();
-  return { solution, solveMs: t1 - t0 };
+  return { advice, solveMs: t1 - t0 };
 }

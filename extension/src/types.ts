@@ -36,12 +36,52 @@ export interface BoardDetection {
   rack_tiles: DetectedTile[];
 }
 
-export type Objective = "max_tiles" | "max_points";
+export type GameMode = "smart" | "initial_meld" | "endgame";
 
-export interface SolveOptions {
-  objective: Objective;
-  initial_meld: boolean;
-  minimize_disruption: boolean;
+export type PlanKind =
+  | "win"
+  | "hold_joker"
+  | "best_play"
+  | "max_points"
+  | "quick_play"
+  | "use_joker";
+
+export type TileSource =
+  | { kind: "rack" }
+  | { kind: "table_set"; set_idx: number };
+
+export interface TileTransfer {
+  tile: Tile;
+  from: TileSource;
+}
+
+export type MoveStep =
+  | {
+      kind: "modify_set";
+      anchor_set_idx: number;
+      before: Tile[];
+      after: TileSet;
+      kept: Tile[];
+      removed: Tile[];
+      added: TileTransfer[];
+    }
+  | {
+      kind: "create_set";
+      after: TileSet;
+      transfers: TileTransfer[];
+    };
+
+export interface MovePlan {
+  steps: MoveStep[];
+  dissolved_sets: number[];
+  total_drags: number;
+}
+
+export interface RackHealth {
+  deadwood_points: number;
+  jokers_held: number;
+  connected_tiles: number;
+  orphan_tiles: number;
 }
 
 export interface SolveResult {
@@ -57,9 +97,27 @@ export interface SolveResult {
   full_table: TileSet[];
 }
 
+export interface StrategyPlan {
+  kind: PlanKind;
+  label: string;
+  reason: string;
+  solution: SolveResult;
+  move_plan: MovePlan;
+  rack_after: RackHealth;
+}
+
+export interface StrategicAdvice {
+  mode: GameMode;
+  playable: boolean;
+  headline: string;
+  tip: string;
+  rack_now: RackHealth;
+  plans: StrategyPlan[];
+}
+
 export interface RunAnalysis {
   detection: BoardDetection;
-  solution: SolveResult;
+  advice: StrategicAdvice;
   visionMs: number;
   solveMs: number;
 }

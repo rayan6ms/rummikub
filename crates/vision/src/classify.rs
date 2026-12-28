@@ -348,7 +348,8 @@ fn percentile_f32(vals: &mut [f32], p: f32) -> f32 {
     if vals.is_empty() {
         return 0.0;
     }
-    vals.sort_by(f32::total_cmp);
     let idx = (((vals.len() - 1) as f32) * p).round() as usize;
-    vals[idx.min(vals.len() - 1)]
+    let clamped = idx.min(vals.len() - 1);
+    let (_, nth, _) = vals.select_nth_unstable_by(clamped, f32::total_cmp);
+    *nth
 }

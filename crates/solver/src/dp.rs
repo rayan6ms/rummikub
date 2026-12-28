@@ -244,12 +244,15 @@ fn solve_dp_inner(
         if want_bp { Vec::with_capacity(13) } else { Vec::new() };
 
     let mut outer: FxHashMap<u32, Score> = FxHashMap::default();
+    let mut next_outer: FxHashMap<u32, Score> = FxHashMap::default();
+    let mut inner: FxHashMap<u64, Score> = FxHashMap::default();
+    let mut next_inner: FxHashMap<u64, Score> = FxHashMap::default();
     outer.insert(0u32, Score::default());
 
     for n in 0..13 {
         let val = (n + 1) as u16;
 
-        let mut inner: FxHashMap<u64, Score> = FxHashMap::default();
+        inner.clear();
         inner.reserve(outer.len());
         for (&ost, &sc) in &outer {
             inner.insert(pack_inner(ost, 0, 0), sc);
@@ -268,7 +271,7 @@ fn solve_dp_inner(
             let next_real_1 = if n + 1 < 13 { max_real[n + 1][c] } else { 0 };
             let next_real_2 = if n + 2 < 13 { max_real[n + 2][c] } else { 0 };
 
-            let mut next_inner: FxHashMap<u64, Score> = FxHashMap::default();
+            next_inner.clear();
             next_inner.reserve(inner.len());
             let bp = &mut step_color_bp[c];
 
@@ -425,14 +428,14 @@ fn solve_dp_inner(
                 }
             }
 
-            inner = next_inner;
+            std::mem::swap(&mut inner, &mut next_inner);
         }
 
         if want_bp {
             color_bp.push(step_color_bp);
         }
 
-        let mut next_outer: FxHashMap<u32, Score> = FxHashMap::default();
+        next_outer.clear();
         next_outer.reserve(inner.len());
         let mut step_close_bp: FxHashMap<u32, (Score, GroupCloseDecision)> = FxHashMap::default();
 
@@ -513,7 +516,7 @@ fn solve_dp_inner(
         if want_bp {
             close_bp.push(step_close_bp);
         }
-        outer = next_outer;
+        std::mem::swap(&mut outer, &mut next_outer);
         if outer.is_empty() {
             return None;
         }
