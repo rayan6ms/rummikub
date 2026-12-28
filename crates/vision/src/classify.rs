@@ -10,6 +10,26 @@ pub struct Classification {
     pub alternatives: [(Tile, f32); 2],
 }
 
+/// Reusable scratch buffers to eliminate ~12 heap allocations per tile during full-board scans.
+#[derive(Default)]
+pub struct ClassifyScratch {
+    rs: Vec<f32>,
+    gs: Vec<f32>,
+    bs: Vec<f32>,
+    rgb_buf: Vec<(f32, f32, f32)>,
+    diffs: Vec<f32>,
+    diffs_sorted: Vec<f32>,
+    ink_mask: Vec<u8>,
+    visited: Vec<u8>,
+    stack: Vec<(usize, usize)>,
+    comp: Vec<usize>,
+    ink_pixels: Vec<(f32, f32, f32, f32)>,
+    square: Vec<f32>,
+    ink_rs: Vec<f32>,
+    ink_gs: Vec<f32>,
+    ink_bs: Vec<f32>,
+}
+
 /// Extract a zero-mean, L2-normalized 24x24 glyph vector from an RGBA tile patch.
 ///
 /// The exact same function is used both to generate the embedded templates from
@@ -22,6 +42,19 @@ pub fn extract_glyph_vector(
     y: u32,
     w: u32,
     h: u32,
+) -> Option<([f32; TEMPLATE_LEN], Color)> {
+    let mut scratch = ClassifyScratch::default();
+    extract_glyph_vector_with_scratch(rgba, img_w, x, y, w, h, &mut scratch)
+}
+
+pub fn extract_glyph_vector_with_scratch(
+    rgba: &[u8],
+    img_w: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    scratch: &mut ClassifyScratch,
 ) -> Option<([f32; TEMPLATE_LEN], Color)> {
     if w < 8 || h < 12 || img_w == 0 {
         return None;
@@ -53,10 +86,14 @@ pub fn extract_glyph_vector(
         return None;
     }
 
-    let mut rs = Vec::with_capacity(n_px);
-    let mut gs = Vec::with_capacity(n_px);
-    let mut bs = Vec::with_capacity(n_px);
-    let mut rgb_buf = Vec::with_capacity(n_px);
+    scratch.rs.clear();
+    scratch.gs.clear();
+    scratch.bs.clear();
+    scratch.rgb_buf.clear();
+    scratch.rs.reserve(n_px);
+    scratch.gs.reserve(n_px);
+    scratch.bs.reserve(n_px);
+    scratch.rgb_buf.reserve(n_px);
 
     for py in cy0..cy1 {
         let row_off = (py as usize) * (img_w as usize) * 4;
@@ -65,28 +102,30 @@ pub fn extract_glyph_vector(
             let r = rgba[off] as f32;
             let g = rgba[off + 1] as f32;
             let b = rgba[off + 2] as f32;
-            rs.push(r);
-            gs.push(g);
-            bs.push(b);
-            rgb_buf.push((r, g, b));
+            scratch.rs.push(r);
+            scratch.gs.push(g);
+            scratch.bs.push(b);
+            scratch.rgb_buf.push((r, g, b));
         }
     }
 
     // Estimate cream tile background from the 85th percentile of each channel
-    let bg_r = percentile_f32(&mut rs, 0.85);
-    let bg_g = percentile_f32(&mut gs, 0.85);
-    let bg_b = percentile_f32(&mut bs, 0.85);
+    let bg_r = percentile_f32(&mut scratch.rs, 0.85);
+    let bg_g = percentile_f32(&mut scratch.gs, 0.85);
+    let bg_b = percentile_f32(&mut scratch.bs, 0.85);
 
-    let mut diffs = Vec::with_capacity(n_px);
-    for &(r, g, b) in &rgb_buf {
+    scratch.diffs.clear();
+    scratch.diffs.reserve(n_px);
+    for &(r, g, b) in &scratch.rgb_buf {
         let dr = r - bg_r;
         let dg = g - bg_g;
         let db = b - bg_b;
-        diffs.push((dr * dr + dg * dg + db * db).sqrt());
+        scratch.diffs.push((dr * dr + dg * dg + db * db).sqrt());
     }
 
-    let mut diffs_sorted = diffs.clone();
-    let peak = percentile_f32(&mut diffs_sorted, 0.99);
+    scratch.diffs_sorted.clear();
+    scratch.diffs_sorted.extend_from_slice(&scratch.diffs);
+    let peak = percentile_f32(&mut scratch.diffs_sorted, 0.99);
     if peak < 35.0 {
         // Blank tile / non-tile patch
         return None;
@@ -96,24 +135,32 @@ pub fn extract_glyph_vector(
     let thresh = (peak * 0.56).max(52.0);
 
     // Build binary ink mask and clear any thin border-touching seam strips
-    let mut ink_mask = vec![0u8; n_px];
+    scratch.ink_mask.clear();
+    scratch.ink_mask.resize(n_px, 0);
     for i in 0..n_px {
-        if diffs[i] > thresh {
-            ink_mask[i] = 1;
+        if scratch.diffs[i] > thresh {
+            scratch.ink_mask[i] = 1;
         }
     }
-    clear_border_seams(&mut ink_mask, cw, ch);
+    clear_border_seams(
+        &mut scratch.ink_mask,
+        cw,
+        ch,
+        &mut scratch.visited,
+        &mut scratch.stack,
+        &mut scratch.comp,
+    );
 
     let mut min_x = cw;
     let mut max_x = 0usize;
     let mut min_y = ch;
     let mut max_y = 0usize;
-    let mut ink_pixels: Vec<(f32, f32, f32, f32)> = Vec::new(); // (diff, r, g, b)
+    scratch.ink_pixels.clear();
 
     for iy in 0..ch {
         for ix in 0..cw {
             let idx = iy * cw + ix;
-            if ink_mask[idx] != 0 {
+            if scratch.ink_mask[idx] != 0 {
                 if ix < min_x {
                     min_x = ix;
                 }
@@ -126,17 +173,22 @@ pub fn extract_glyph_vector(
                 if iy > max_y {
                     max_y = iy;
                 }
-                let (r, g, b) = rgb_buf[idx];
-                ink_pixels.push((diffs[idx], r, g, b));
+                let (r, g, b) = scratch.rgb_buf[idx];
+                scratch.ink_pixels.push((scratch.diffs[idx], r, g, b));
             }
         }
     }
 
-    if ink_pixels.len() < 4 || min_x > max_x || min_y > max_y {
+    if scratch.ink_pixels.len() < 4 || min_x > max_x || min_y > max_y {
         return None;
     }
 
-    let color = classify_ink_color(&mut ink_pixels);
+    let color = classify_ink_color(
+        &mut scratch.ink_pixels,
+        &mut scratch.ink_rs,
+        &mut scratch.ink_gs,
+        &mut scratch.ink_bs,
+    );
 
     let sub_w = max_x - min_x + 1;
     let sub_h = max_y - min_y + 1;
@@ -148,16 +200,17 @@ pub fn extract_glyph_vector(
     let low = thresh * 0.90;
     let inv_span = 1.0 / (peak - low).max(1.0);
 
-    let mut square = vec![0.0f32; side * side];
+    scratch.square.clear();
+    scratch.square.resize(side * side, 0.0);
     for sy in 0..sub_h {
         for sx in 0..sub_w {
             let idx = (min_y + sy) * cw + (min_x + sx);
-            let v = if ink_mask[idx] != 0 {
-                ((diffs[idx] - low) * inv_span).clamp(0.45, 1.0)
+            let v = if scratch.ink_mask[idx] != 0 {
+                ((scratch.diffs[idx] - low) * inv_span).clamp(0.45, 1.0)
             } else {
                 0.0
             };
-            square[(pad_y + sy) * side + (pad_x + sx)] = v;
+            scratch.square[(pad_y + sy) * side + (pad_x + sx)] = v;
         }
     }
 
@@ -177,10 +230,10 @@ pub fn extract_glyph_vector(
             let x1 = (x0 + 1).min(side - 1);
             let wx = fx - (x0 as f32);
 
-            let v00 = square[y0 * side + x0];
-            let v10 = square[y0 * side + x1];
-            let v01 = square[y1 * side + x0];
-            let v11 = square[y1 * side + x1];
+            let v00 = scratch.square[y0 * side + x0];
+            let v10 = scratch.square[y0 * side + x1];
+            let v01 = scratch.square[y1 * side + x0];
+            let v11 = scratch.square[y1 * side + x1];
             let top = v00 + (v10 - v00) * wx;
             let bot = v01 + (v11 - v01) * wx;
             let val = top + (bot - top) * wy;
@@ -212,7 +265,20 @@ pub fn classify_tile(
     w: u32,
     h: u32,
 ) -> Option<Classification> {
-    let (vec, color) = extract_glyph_vector(rgba, img_w, x, y, w, h)?;
+    let mut scratch = ClassifyScratch::default();
+    classify_tile_with_scratch(rgba, img_w, x, y, w, h, &mut scratch)
+}
+
+pub fn classify_tile_with_scratch(
+    rgba: &[u8],
+    img_w: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    scratch: &mut ClassifyScratch,
+) -> Option<Classification> {
+    let (vec, color) = extract_glyph_vector_with_scratch(rgba, img_w, x, y, w, h, scratch)?;
 
     let mut scores: [(usize, f32); 14] = [(0, f32::NEG_INFINITY); 14];
     for (num, tmpl) in GLYPH_TEMPLATES.iter().enumerate() {
@@ -257,10 +323,16 @@ pub fn classify_tile(
 /// Remove any thin border-hugging seam component (e.g. a 1-4px strip of blue felt
 /// or tile-bevel shadow along an outer edge) while preserving wide centered glyphs
 /// like the Joker's circular outline.
-fn clear_border_seams(mask: &mut [u8], cw: usize, ch: usize) {
-    let mut visited = vec![0u8; cw * ch];
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    let mut comp: Vec<usize> = Vec::new();
+fn clear_border_seams(
+    mask: &mut [u8],
+    cw: usize,
+    ch: usize,
+    visited: &mut Vec<u8>,
+    stack: &mut Vec<(usize, usize)>,
+    comp: &mut Vec<usize>,
+) {
+    visited.clear();
+    visited.resize(cw * ch, 0);
 
     for y in 0..ch {
         for x in 0..cw {
@@ -305,27 +377,40 @@ fn clear_border_seams(mask: &mut [u8], cw: usize, ch: usize) {
             let is_thin_lr = (bx0 == 0 || bx1 + 1 == cw) && bw <= (cw / 5).max(3);
             let is_thin_tb = (by0 == 0 || by1 + 1 == ch) && bh <= (ch / 5).max(3);
             if is_thin_lr || is_thin_tb {
-                for ci in &comp {
-                    mask[*ci] = 0;
+                for &ci in comp.iter() {
+                    mask[ci] = 0;
                 }
             }
         }
     }
 }
 
-fn classify_ink_color(ink_pixels: &mut [(f32, f32, f32, f32)]) -> Color {
+fn classify_ink_color(
+    ink_pixels: &mut [(f32, f32, f32, f32)],
+    rs: &mut Vec<f32>,
+    gs: &mut Vec<f32>,
+    bs: &mut Vec<f32>,
+) -> Color {
     // Keep top 60% strongest ink pixels to avoid anti-aliased edge blending
     ink_pixels.sort_by(|a, b| b.0.total_cmp(&a.0));
     let keep = ((ink_pixels.len() * 6) / 10).max(1);
     let slice = &ink_pixels[..keep];
 
-    let mut rs: Vec<f32> = slice.iter().map(|p| p.1).collect();
-    let mut gs: Vec<f32> = slice.iter().map(|p| p.2).collect();
-    let mut bs: Vec<f32> = slice.iter().map(|p| p.3).collect();
+    rs.clear();
+    gs.clear();
+    bs.clear();
+    rs.reserve(keep);
+    gs.reserve(keep);
+    bs.reserve(keep);
+    for p in slice {
+        rs.push(p.1);
+        gs.push(p.2);
+        bs.push(p.3);
+    }
 
-    let mr = percentile_f32(&mut rs, 0.5);
-    let mg = percentile_f32(&mut gs, 0.5);
-    let mb = percentile_f32(&mut bs, 0.5);
+    let mr = percentile_f32(rs, 0.5);
+    let mg = percentile_f32(gs, 0.5);
+    let mb = percentile_f32(bs, 0.5);
 
     let mx = mr.max(mg).max(mb);
     let mn = mr.min(mg).min(mb);

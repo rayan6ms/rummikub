@@ -1,6 +1,8 @@
 import {
   analyzeCanvas,
+  capturePollThumbnail,
   checkCanvasTurnState,
+  computeBoardFrameDelta,
   findGameCanvas,
   initEngine,
   reRecommendBoard,
@@ -620,12 +622,15 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     manualOverride = null;
   };
 
+  let wakePoll: (() => void) | null = null;
+
   const setAutoTurn = (enabled: boolean): void => {
     autoTurnEnabled = enabled;
     const myPollEpoch = ++pollEpoch;
     pollInFlight = false;
+    wakePoll = null;
     if (pollTimer !== null) {
-      window.clearInterval(pollTimer);
+      window.clearTimeout(pollTimer);
       pollTimer = null;
     }
     if (settleTimer !== null) {
@@ -643,10 +648,82 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     turnEndStreak = 0;
     lobbyMissStreak = 0;
     hud.setTurnStatus("lobby");
-    pollTimer = window.setInterval(() => {
-      if (busy || pollInFlight) return;
+
+    /**
+     * Waits until consecutive lightweight 240px board thumbnails stop moving (delta <= 1.5)
+     * so we never capture mid-slide animation, while triggering faster (~310ms) when still.
+     */
+    const scheduleSettledSolve = (): void => {
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      let prevThumb: Uint8Array | null = null;
+      let prevW = 0;
+      let prevH = 0;
+      let checks = 0;
+      const maxChecks = 4;
+
+      const tickSettle = (): void => {
+        settleTimer = null;
+        if (myPollEpoch !== pollEpoch || !wasMyTurn) return;
+        const c = findGameCanvas();
+        if (!c) return;
+        const cur = capturePollThumbnail(c);
+        if (cur && prevThumb && cur.width === prevW && cur.height === prevH) {
+          const delta = computeBoardFrameDelta(
+            prevThumb,
+            cur.rgba,
+            cur.width,
+            cur.height,
+          );
+          if (delta <= 1.5 || checks >= maxChecks) {
+            void runSolve({ fromAutoTurn: true, allowWarningRetry: true });
+            return;
+          }
+        } else if (checks >= maxChecks) {
+          void runSolve({ fromAutoTurn: true, allowWarningRetry: true });
+          return;
+        }
+        if (cur) {
+          // Copy thumbnail bytes since capturePollThumbnail reuses its canvas buffer
+          prevThumb = new Uint8Array(cur.rgba);
+          prevW = cur.width;
+          prevH = cur.height;
+        }
+        checks += 1;
+        settleTimer = window.setTimeout(tickSettle, 130);
+      };
+
+      settleTimer = window.setTimeout(tickSettle, 180);
+    };
+
+    const scheduleNextPoll = (delayMs?: number): void => {
+      if (myPollEpoch !== pollEpoch || !autoTurnEnabled) return;
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (document.hidden) return;
+      const interval = delayMs ?? (wasInMatch ? 400 : 950);
+      pollTimer = window.setTimeout(() => {
+        pollTimer = null;
+        runPollOnce();
+      }, interval);
+    };
+
+    const runPollOnce = (): void => {
+      if (myPollEpoch !== pollEpoch || !autoTurnEnabled) return;
+      if (document.hidden) return;
+      if (busy || pollInFlight) {
+        scheduleNextPoll();
+        return;
+      }
       const canvas = findGameCanvas();
-      if (!canvas) return;
+      if (!canvas) {
+        scheduleNextPoll();
+        return;
+      }
       ensureCanvasObserved(canvas);
 
       pollInFlight = true;
@@ -655,7 +732,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
           if (myPollEpoch !== pollEpoch) return;
           if (!turn.in_match) {
             if (wasInMatch || wasMyTurn) {
-              // Debounce 3 polls (1.2s) so brief modals/animations never reset an active match
+              // Debounce 3 polls (~1.2s) so brief modals/animations never reset an active match
               lobbyMissStreak += 1;
               if (lobbyMissStreak < 3) return;
               analysisEpoch += 1;
@@ -711,12 +788,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
             wasMyTurn = true;
             turnEndStreak = 0;
             hud.setTurnStatus("settling");
-            if (settleTimer !== null) window.clearTimeout(settleTimer);
-            settleTimer = window.setTimeout(() => {
-              settleTimer = null;
-              if (myPollEpoch !== pollEpoch || !wasMyTurn) return;
-              void runSolve({ fromAutoTurn: true, allowWarningRetry: true });
-            }, 450);
+            scheduleSettledSolve();
           } else if (wasMyTurn) {
             if (turn.opponent_turn) {
               // An opponent's green ring lit up: confirm turn end after 2 polls (800ms)
@@ -742,9 +814,17 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
         .finally(() => {
           if (myPollEpoch === pollEpoch) {
             pollInFlight = false;
+            scheduleNextPoll();
           }
         });
-    }, 400);
+    };
+
+    wakePoll = () => {
+      if (!document.hidden && myPollEpoch === pollEpoch && autoTurnEnabled) {
+        scheduleNextPoll(150);
+      }
+    };
+    scheduleNextPoll(200);
   };
 
   const hud = new SolverHud(
@@ -864,6 +944,16 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   };
   window.addEventListener("resize", onResize, { passive: true });
 
+  const onVisibilityChange = () => {
+    if (!document.hidden) {
+      wakePoll?.();
+    } else if (pollTimer !== null) {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+
   const existingCanvas = findGameCanvas();
   if (existingCanvas) {
     ensureCanvasObserved(existingCanvas);
@@ -890,6 +980,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       resetContainerTransform();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", onResize);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       overlay.destroy();
       hud.destroy();
     },

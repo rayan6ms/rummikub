@@ -61,6 +61,83 @@ export function findGameCanvas(): HTMLCanvasElement | null {
 
 const MAX_CAPTURE_WIDTH = 1280;
 
+/**
+ * Checks whether an RGBA frame is effectively all-black/cleared (typically happens
+ * when the extension was installed/reloaded on an already-open tab after WebGL init).
+ */
+export function isBlankRgbaFrame(rgba: Uint8Array): boolean {
+  const pxCount = rgba.length >> 2;
+  if (pxCount === 0) return true;
+  const step = Math.max(1, Math.floor(pxCount / 360));
+  for (let i = 0; i < pxCount; i += step) {
+    const off = i << 2;
+    if (rgba[off] + rgba[off + 1] + rgba[off + 2] > 9) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Computes mean per-channel RGB difference across two equal-sized poll thumbnails
+ * in the central board region (used to detect when tile slide animations settle).
+ */
+export function computeBoardFrameDelta(
+  a: Uint8Array,
+  b: Uint8Array,
+  width: number,
+  height: number,
+): number {
+  if (a.length !== b.length || width < 32 || height < 32) return 0;
+  const x0 = Math.floor(width * 0.12);
+  const x1 = Math.floor(width * 0.88);
+  const y0 = Math.floor(height * 0.04);
+  const y1 = Math.floor(height * 0.96);
+  let sum = 0;
+  let count = 0;
+  for (let y = y0; y < y1; y += 2) {
+    const row = y * width;
+    for (let x = x0; x < x1; x += 2) {
+      const off = (row + x) << 2;
+      sum +=
+        Math.abs(a[off] - b[off]) +
+        Math.abs(a[off + 1] - b[off + 1]) +
+        Math.abs(a[off + 2] - b[off + 2]);
+      count += 3;
+    }
+  }
+  return count > 0 ? sum / count : 0;
+}
+
+/** Fast 240px thumbnail capture used for turn polling and animation settle checks. */
+export function capturePollThumbnail(
+  canvas: HTMLCanvasElement,
+): { rgba: Uint8Array; width: number; height: number } | null {
+  if (canvas.width < 64 || canvas.height < 64) return null;
+  const pw = 240;
+  const ph = Math.max(120, Math.round((canvas.height / canvas.width) * pw));
+  if (!pollCanvas) {
+    pollCanvas = document.createElement("canvas");
+    pollCtx = pollCanvas.getContext("2d", { willReadFrequently: true });
+  }
+  if (!pollCtx) return null;
+  if (pollCanvas.width !== pw || pollCanvas.height !== ph) {
+    pollCanvas.width = pw;
+    pollCanvas.height = ph;
+  }
+  pollCtx.drawImage(canvas, 0, 0, pw, ph);
+  const img = pollCtx.getImageData(0, 0, pw, ph);
+  return {
+    rgba: new Uint8Array(
+      img.data.buffer,
+      img.data.byteOffset,
+      img.data.byteLength,
+    ),
+    width: pw,
+    height: ph,
+  };
+}
+
 export function captureCanvasRgba(
   canvas: HTMLCanvasElement,
 ): Promise<{ rgba: Uint8Array; width: number; height: number }> {
@@ -95,15 +172,20 @@ export function captureCanvasRgba(
         }
         scratchCtx.drawImage(canvas, 0, 0, width, height);
         const imageData = scratchCtx.getImageData(0, 0, width, height);
-        resolve({
-          rgba: new Uint8Array(
-            imageData.data.buffer,
-            imageData.data.byteOffset,
-            imageData.data.byteLength,
-          ),
-          width,
-          height,
-        });
+        const rgba = new Uint8Array(
+          imageData.data.buffer,
+          imageData.data.byteOffset,
+          imageData.data.byteLength,
+        );
+        if (isBlankRgbaFrame(rgba)) {
+          reject(
+            new Error(
+              "WebGL canvas frame was blank — refresh this tab once so the extension hooks WebGL capture.",
+            ),
+          );
+          return;
+        }
+        resolve({ rgba, width, height });
       } catch (err) {
         reject(err);
       }
@@ -118,29 +200,12 @@ export function captureCanvasRgba(
 export async function checkCanvasTurnState(
   canvas: HTMLCanvasElement,
 ): Promise<TurnState> {
-  if (canvas.width < 64 || canvas.height < 64) {
+  const thumb = capturePollThumbnail(canvas);
+  if (!thumb) {
     return { in_match: false, is_my_turn: false };
   }
   await initEngine();
-  const pw = 240;
-  const ph = Math.max(120, Math.round((canvas.height / canvas.width) * pw));
-  if (!pollCanvas) {
-    pollCanvas = document.createElement("canvas");
-    pollCtx = pollCanvas.getContext("2d", { willReadFrequently: true });
-  }
-  if (!pollCtx) return { in_match: false, is_my_turn: false };
-  if (pollCanvas.width !== pw || pollCanvas.height !== ph) {
-    pollCanvas.width = pw;
-    pollCanvas.height = ph;
-  }
-  pollCtx.drawImage(canvas, 0, 0, pw, ph);
-  const img = pollCtx.getImageData(0, 0, pw, ph);
-  const rgba = new Uint8Array(
-    img.data.buffer,
-    img.data.byteOffset,
-    img.data.byteLength,
-  );
-  return check_turn_state(rgba, pw, ph) as TurnState;
+  return check_turn_state(thumb.rgba, thumb.width, thumb.height) as TurnState;
 }
 
 export async function analyzeCanvas(

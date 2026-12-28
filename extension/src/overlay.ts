@@ -20,22 +20,22 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 const COLOR_RACK = "#22c55e";
 const COLOR_TABLE = "#f59e0b";
-const COLOR_NEW_ZONE = "#34d399";
+const COLOR_NEW_ZONE = "#38bdf8";
 const COLOR_OUT = "#b91c1c";
 
 function tileSvgFillColor(tile: Tile): string {
   if (tile.kind === "joker") {
-    return tile.color === "Red" ? "#b91c1c" : "#141414";
+    return tile.color === "Red" ? "#c81e32" : "#141414";
   }
   switch (tile.color) {
     case "Black":
       return "#141414";
     case "Blue":
-      return "#1351c4";
+      return "#1250c4";
     case "Yellow":
-      return "#a34300";
+      return "#b25000";
     case "Red":
-      return "#b91c1c";
+      return "#c81e32";
   }
 }
 
@@ -829,7 +829,7 @@ export class CanvasOverlay {
       "font-family": "ui-sans-serif, system-ui, sans-serif",
       "font-size": String(Math.round(10.5 * scale)),
       "font-weight": "900",
-      fill: "#052e16",
+      fill: "#082032",
     });
     pillTxt.textContent = labelText;
     this.svg.appendChild(pillTxt);
@@ -855,10 +855,10 @@ export class CanvasOverlay {
           width: slotW.toFixed(1),
           height: slotH.toFixed(1),
           rx: "5",
-          fill: "#f5efe2",
-          stroke: "#c9bfae",
+          fill: "#fcfaf4",
+          stroke: "#d1c8b8",
           "stroke-width": "1.2",
-          opacity: "0.92",
+          opacity: "0.95",
         }),
       );
 
@@ -937,7 +937,7 @@ export class CanvasOverlay {
       "font-family": "ui-sans-serif, system-ui, sans-serif",
       "font-size": String(Math.round(10 * scale)),
       "font-weight": "800",
-      fill: COLOR_NEW_ZONE,
+      fill: "#7dd3fc",
     });
     stxt.textContent = String(stepNum);
     this.svg.appendChild(stxt);

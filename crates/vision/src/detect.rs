@@ -1,5 +1,5 @@
-use crate::classify::classify_tile;
-use rummikub_solver::{Tile, TileSet};
+use crate::classify::{classify_tile_with_scratch, ClassifyScratch};
+use rummikub_solver::{Color, Tile, TileSet};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,26 +111,31 @@ pub fn detect_turn_state(rgba: &[u8], width: u32, height: u32) -> TurnState {
         };
     }
 
-    // 2. Check bottom-left local player avatar at full pixel precision (stride 1 on small poll
-    //    frames; stride 2 on full-res frames) so thin drained timer arcs are never missed.
+    // 2. Check bottom-left local player avatar annular perimeter (excluding center face/shirt)
+    //    so green or red avatar artwork never falsely triggers turn detection.
     let stride = if w > 480 { 2 } else { 1 };
-    let (my_green, my_red) =
-        sample_avatar_ring_fractions(rgba, w, h, (0.0, 0.14, 0.72, 0.97), stride);
-    let is_my_turn = my_green >= 0.007;
-    let is_low_time = my_red >= 0.008;
+    let (my_green, my_red) = sample_avatar_ring_fractions(
+        rgba,
+        w,
+        h,
+        (0.010, 0.125, 0.765, 0.965),
+        stride,
+    );
+    let is_my_turn = my_green >= 0.011;
+    let is_low_time = my_red >= 0.012;
 
     // 3. Check standard opponent avatar positions (top-left, top-center, top-right, mid-left)
-    //    for an unmistakable bright green active-turn ring.
+    //    on their outer circular perimeter for an unmistakable bright green active-turn ring.
     let opp_boxes: [(f32, f32, f32, f32); 4] = [
-        (0.00, 0.14, 0.01, 0.28),
-        (0.42, 0.58, 0.00, 0.22),
-        (0.86, 1.00, 0.01, 0.28),
-        (0.00, 0.14, 0.35, 0.63),
+        (0.010, 0.125, 0.025, 0.245),
+        (0.435, 0.565, 0.005, 0.215),
+        (0.875, 0.990, 0.025, 0.245),
+        (0.010, 0.125, 0.365, 0.595),
     ];
     let opponent_turn = !is_my_turn
         && opp_boxes.iter().any(|&roi| {
             let (g, _) = sample_avatar_ring_fractions(rgba, w, h, roi, stride);
-            g >= 0.009
+            g >= 0.012
         });
 
     TurnState {
@@ -141,6 +146,8 @@ pub fn detect_turn_state(rgba: &[u8], width: u32, height: u32) -> TurnState {
     }
 }
 
+/// Samples ONLY the outer annular perimeter band around an avatar ROI (normalized radius
+/// 0.58..=1.18), ignoring the inner 58% avatar face/clothes core to prevent false triggers.
 fn sample_avatar_ring_fractions(
     rgba: &[u8],
     w: usize,
@@ -153,13 +160,26 @@ fn sample_avatar_ring_fractions(
     let ax1 = ((w as f32) * x1f).min(w as f32) as usize;
     let ay0 = ((h as f32) * y0f) as usize;
     let ay1 = ((h as f32) * y1f).min(h as f32) as usize;
+    let cx = ((ax0 + ax1) as f32) * 0.5;
+    let cy = ((ay0 + ay1) as f32) * 0.5;
+    let inv_rx = 2.0 / ((ax1.saturating_sub(ax0)).max(1) as f32);
+    let inv_ry = 2.0 / ((ay1.saturating_sub(ay0)).max(1) as f32);
+
     let mut green_px = 0usize;
     let mut red_px = 0usize;
     let mut samples = 0usize;
 
     for y in (ay0..ay1).step_by(stride) {
+        let dy = ((y as f32) - cy) * inv_ry;
+        let dy2 = dy * dy;
         let row = y * w;
         for x in (ax0..ax1).step_by(stride) {
+            let dx = ((x as f32) - cx) * inv_rx;
+            let r2 = dx * dx + dy2;
+            // Skip inner avatar face/clothing core (<0.58 radius) and far corners (>1.18 radius)
+            if !(0.336..=1.392).contains(&r2) {
+                continue;
+            }
             let off = (row + x) * 4;
             let r = rgba[off] as i32;
             let g = rgba[off + 1] as i32;
@@ -332,12 +352,47 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
         }
     }
 
-    // 5a. Split vertically stacked multi-row blobs (e.g. 2 rows touching on a dense table or 2-row rack)
+    // 5a. Measure live single-tile height & aspect ratio so multi-row and multi-tile
+    //     strip splitting adapts automatically to any Unity board zoom level.
+    let single_heights: Vec<f32> = raw_boxes
+        .iter()
+        .filter_map(|(b, _)| {
+            let r = (b.w as f32) / (b.h as f32);
+            if b.h <= max_single_h && (0.52..=0.95).contains(&r) {
+                Some(b.h as f32)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let single_ratios: Vec<f32> = raw_boxes
+        .iter()
+        .filter_map(|(b, _)| {
+            let r = (b.w as f32) / (b.h as f32);
+            if b.h <= max_single_h && (0.52..=0.95).contains(&r) {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let approx_row_h = if single_heights.len() >= 3 {
+        median_f32(single_heights).max(20.0)
+    } else {
+        ((h as f32) * 0.11).max(32.0)
+    };
+    let tile_aspect = if single_ratios.len() >= 3 {
+        median_f32(single_ratios).clamp(0.64, 0.78)
+    } else {
+        0.715
+    };
+    let eff_max_single_h = (approx_row_h * 1.48).min(max_single_h as f32) as u32;
+
+    // Split vertically stacked multi-row blobs (e.g. 2-4 rows touching on a dense zoomed-out table)
     let mut row_boxes: Vec<BBox> = Vec::with_capacity(raw_boxes.len() + 8);
-    let approx_row_h = ((h as f32) * 0.11).max(32.0);
     for (bbox, _) in raw_boxes {
-        if bbox.h > max_single_h {
-            let rows = ((bbox.h as f32) / approx_row_h).round().clamp(2.0, 3.0) as u32;
+        if bbox.h > eff_max_single_h {
+            let rows = ((bbox.h as f32) / approx_row_h).round().clamp(2.0, 4.0) as u32;
             let vsplits = find_vertical_splits(rgba, width, bbox, rows);
             for i in 0..rows as usize {
                 let sy0 = vsplits[i];
@@ -366,8 +421,8 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
         if ratio <= 0.98 {
             tile_boxes.push(bbox);
         } else {
-            // Multiple tiles touching horizontally (e.g. 2 or 3 tiles in a run)
-            let approx_tile_w = (bbox.h as f32) * 0.715;
+            // Multiple tiles touching horizontally (e.g. 2..13 tiles in a run)
+            let approx_tile_w = (bbox.h as f32) * tile_aspect;
             let count = ((bbox.w as f32) / approx_tile_w).round().max(2.0) as u32;
             let splits = find_strip_splits(rgba, width, bbox, count);
             for i in 0..count as usize {
@@ -385,12 +440,15 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
         }
     }
 
-    // 6. Classify each tile box and separate into Table vs. Rack
+    // 6. Classify each tile box using one reusable scratch buffer (zero per-tile allocations)
     let mut table_tiles: Vec<DetectedTile> = Vec::new();
     let mut rack_tiles: Vec<DetectedTile> = Vec::new();
+    let mut scratch = ClassifyScratch::default();
 
     for bbox in tile_boxes {
-        let Some(cls) = classify_tile(rgba, width, bbox.x, bbox.y, bbox.w, bbox.h) else {
+        let Some(cls) =
+            classify_tile_with_scratch(rgba, width, bbox.x, bbox.y, bbox.w, bbox.h, &mut scratch)
+        else {
             continue;
         };
         // Reject low-confidence false positives (non-tile cream UI elements)
@@ -792,6 +850,35 @@ fn heal_and_validate_table_sets(
             }
         }
 
+        // If same-color glyph alternatives didn't heal, check for a single close-hue
+        // color misread in a run (e.g. Red <-> Orange or Black <-> Blue) respecting deck cap.
+        if best_fix.is_none() && raw.len() >= 3 {
+            for (pos, dt) in set.tiles.iter().enumerate() {
+                let Tile::Number { color, value } = dt.tile else {
+                    continue;
+                };
+                let alt_color = match color {
+                    Color::Red => Color::Yellow,
+                    Color::Yellow => Color::Red,
+                    Color::Black => Color::Blue,
+                    Color::Blue => Color::Black,
+                };
+                let alt_tile = Tile::Number {
+                    color: alt_color,
+                    value,
+                };
+                if current_count(alt_tile, &counts, jokers) >= 2 {
+                    continue;
+                }
+                let mut trial = raw.clone();
+                trial[pos] = alt_tile;
+                if matches!(TileSet::try_from_tiles(&trial), Some(TileSet::Run { .. })) {
+                    best_fix = Some((pos, alt_tile, (dt.confidence * 0.92).max(0.70), dt.confidence));
+                    break;
+                }
+            }
+        }
+
         if let Some((pos, healed_tile, healed_conf, _)) = best_fix {
             let prev_tile = set.tiles[pos].tile;
             sub_count(prev_tile, &mut counts, &mut jokers);
@@ -948,5 +1035,18 @@ mod tests {
         assert!(warnings2.is_empty());
         assert_eq!(healable[0].tiles[2].tile, Tile::Number { color: Color::Red, value: 8 });
         assert!((healable[0].tiles[2].confidence - 0.82).abs() < 1e-6);
+
+        // Close-hue run healing: 6_Y misread in a Red run [6_Y, 7_R, 8_R] heals to 6_R
+        let mut color_run = vec![DetectedSet {
+            tiles: vec![
+                make_tile("6_Y", 100, 200, 36, 50),
+                make_tile("7_R", 138, 200, 36, 50),
+                make_tile("8_R", 176, 200, 36, 50),
+            ],
+            bbox: BBox { x: 100, y: 200, w: 112, h: 50 },
+        }];
+        let warnings3 = heal_and_validate_table_sets(&mut color_run, &[]);
+        assert!(warnings3.is_empty());
+        assert_eq!(color_run[0].tiles[0].tile, Tile::Number { color: Color::Red, value: 6 });
     }
 }

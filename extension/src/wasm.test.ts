@@ -8,9 +8,14 @@ import initWasm, {
   recommend_only,
   solve_only,
 } from "./wasm-pkg/rummikub_wasm.js";
+import { computeBoardFrameDelta, isBlankRgbaFrame } from "./engine";
 import {
   buildPlanProvenance,
+  DOCK_W,
+  DOCK_W_COMPACT,
   getActiveParkedTiles,
+  getAlreadyRemovedTiles,
+  getDockWidth,
   getPendingRemovals,
   isForwardPark,
   shouldStartInSpotlight,
@@ -266,5 +271,18 @@ describe("rummikub WASM strategy + vision bindings", () => {
     expect(tileCode(parked[0].tile)).toBe("6_R");
     // Step 1's removed Joker was already pulled in Step 0, so zero pending removals!
     expect(getPendingRemovals(1, [tJ], prov, new Set([0])).length).toBe(0);
+    const alreadyGone = getAlreadyRemovedTiles(1, [tJ], prov, new Set([0]));
+    expect(alreadyGone.length).toBe(1);
+    expect(tileCode(alreadyGone[0])).toBe("0_K");
+
+    expect(getDockWidth(1280)).toBe(DOCK_W_COMPACT);
+    expect(getDockWidth(1440)).toBe(DOCK_W);
+
+    const blank = new Uint8Array(64 * 64 * 4);
+    expect(isBlankRgbaFrame(blank)).toBe(true);
+    const lit = new Uint8Array(64 * 64 * 4).fill(180);
+    expect(isBlankRgbaFrame(lit)).toBe(false);
+    expect(computeBoardFrameDelta(lit, lit, 64, 64)).toBe(0);
+    expect(computeBoardFrameDelta(blank, lit, 64, 64)).toBeGreaterThan(100);
   });
 });

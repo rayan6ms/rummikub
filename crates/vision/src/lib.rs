@@ -196,6 +196,18 @@ mod tests {
         assert!(!inactive.is_low_time);
         assert!(!inactive.opponent_turn);
 
+        // Bright green & red artwork inside the avatar CENTER core must NOT false-trigger turn ring
+        let mut green_shirt = opponent_turn.clone();
+        for y in (h * 84 / 100)..(h * 90 / 100) {
+            for x in (w * 5 / 100)..(w * 9 / 100) {
+                green_shirt.put_pixel(x, y, image::Rgba([30, 225, 55, 255]));
+            }
+        }
+        let shirt_state = detect_turn_state(green_shirt.as_raw(), w, h);
+        assert!(shirt_state.in_match);
+        assert!(!shirt_state.is_my_turn);
+        assert!(!shirt_state.is_low_time);
+
         // Light up green ring around top-left opponent avatar -> opponent_turn == true
         for y in (h * 6 / 100)..(h * 20 / 100) {
             for x in (w * 2 / 100)..(w * 4 / 100) {

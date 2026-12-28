@@ -89,7 +89,7 @@ const HUD_STYLES = `
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid #f59e0b;
+  outline: 2px solid #38bdf8;
   outline-offset: 2px;
 }
 
@@ -266,9 +266,9 @@ textarea:focus-visible {
   color: #faf6ee;
 }
 .icon-btn.active {
-  background: rgba(245, 158, 11, 0.22);
-  border-color: rgba(245, 158, 11, 0.6);
-  color: #fde68a;
+  background: rgba(56, 189, 248, 0.20);
+  border-color: rgba(56, 189, 248, 0.62);
+  color: #bae6fd;
 }
 
 .body {
@@ -342,8 +342,8 @@ textarea:focus-visible {
   border-color: rgba(148, 163, 184, 0.28);
 }
 .verdict.warn {
-  background: rgba(245, 158, 11, 0.14);
-  border-color: rgba(251, 191, 36, 0.48);
+  background: rgba(249, 115, 22, 0.16);
+  border-color: rgba(251, 146, 60, 0.58);
 }
 .verdict.err {
   background: rgba(185, 28, 28, 0.20);
@@ -357,7 +357,7 @@ textarea:focus-visible {
   line-height: 1.25;
 }
 .verdict.win .verdict-title { color: #fde68a; }
-.verdict.warn .verdict-title { color: #fde68a; }
+.verdict.warn .verdict-title { color: #fed7aa; }
 .verdict-sub {
   font-size: 12px;
   line-height: 1.4;
@@ -555,7 +555,7 @@ textarea:focus-visible {
   border-radius: 999px;
 }
 .step-pill.kind-new:not(.active):not(.done)::after {
-  background: #22c55e;
+  background: #38bdf8;
 }
 .step-pill.kind-edit:not(.active):not(.done)::after {
   background: #f59e0b;
@@ -657,8 +657,8 @@ textarea:focus-visible {
   font-weight: 900;
 }
 .set-tag.new {
-  background: #22c55e;
-  color: #052e16;
+  background: #38bdf8;
+  color: #082032;
 }
 .step-action-copy {
   font-size: 12px;
@@ -763,9 +763,9 @@ textarea:focus-visible {
   height: 36px;
   padding: 0 5px;
   border-radius: 5px;
-  background: linear-gradient(180deg, #f7f3ea 0%, #ebe4d5 100%);
-  border: 1px solid #c9c0b0;
-  box-shadow: 0 2px 0 #9f9686;
+  background: linear-gradient(180deg, #fffdf8 0%, #f5f1e6 100%);
+  border: 1px solid #d1c8b8;
+  box-shadow: 0 2px 0 #a39988;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -797,9 +797,9 @@ textarea:focus-visible {
   outline-offset: 1px;
 }
 .tile-k { color: #141414; }
-.tile-b { color: #1351c4; }
-.tile-y { color: #a34300; }
-.tile-r { color: #b91c1c; }
+.tile-b { color: #1250c4; }
+.tile-y { color: #b25000; }
+.tile-r { color: #c81e32; }
 
 .src-tag {
   font-size: 11px;
@@ -856,9 +856,9 @@ textarea:focus-visible {
 }
 .mini-btn:hover { background: #1c3252; }
 .mini-btn.active {
-  background: rgba(245, 158, 11, 0.24);
-  border-color: rgba(245, 158, 11, 0.65);
-  color: #fde68a;
+  background: rgba(56, 189, 248, 0.20);
+  border-color: rgba(56, 189, 248, 0.62);
+  color: #bae6fd;
 }
 .mini-btn.primary {
   background: #ece1cb;
@@ -1935,7 +1935,7 @@ export class SolverHud {
     } else {
       head.innerHTML = `
         <span class="step-num"><span class="num-circle">${idx + 1}</span> <span class="set-tag new">New</span></span>
-        <span class="step-meta">Green zone</span>
+        <span class="step-meta">Open felt</span>
       `;
     }
     card.appendChild(head);
