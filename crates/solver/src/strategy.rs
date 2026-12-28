@@ -166,12 +166,35 @@ pub fn recommend_strategies(
                 win_plan.move_plan.total_drags,
                 plural(win_plan.move_plan.total_drags)
             )
+        } else if win_plan.solution.touched_sets.is_empty() {
+            let ns = win_plan.solution.new_sets.len() as u32;
+            if win_plan.move_plan.steps.len() <= 1 {
+                format!(
+                    "Pure rack finish — {} drag{} into {} new set{}.",
+                    win_plan.move_plan.total_drags,
+                    plural(win_plan.move_plan.total_drags),
+                    ns,
+                    plural(ns)
+                )
+            } else {
+                format!(
+                    "Follow steps 1–{} ({} drag{}, {} new set{}).",
+                    win_plan.move_plan.steps.len(),
+                    win_plan.move_plan.total_drags,
+                    plural(win_plan.move_plan.total_drags),
+                    ns,
+                    plural(ns)
+                )
+            }
         } else {
+            let ts = win_plan.solution.touched_sets.len() as u32;
             format!(
-                "Follow steps 1–{} ({} drags across {} sets).",
+                "Follow steps 1–{} ({} drag{} across {} set{}).",
                 win_plan.move_plan.steps.len(),
                 win_plan.move_plan.total_drags,
-                win_plan.solution.touched_sets.len()
+                plural(win_plan.move_plan.total_drags),
+                ts,
+                plural(ts)
             )
         };
         let mut plans = vec![win_plan];
@@ -188,11 +211,15 @@ pub fn recommend_strategies(
                     quick.tiles_played,
                     plural(quick.tiles_played)
                 ),
-                format!(
-                    "Backup if low on time — touches {} set{}",
-                    quick.touched_sets.len(),
-                    plural(quick.touched_sets.len() as u32)
-                ),
+                if quick.touched_sets.is_empty() {
+                    "Backup if low on time — pure rack play".to_string()
+                } else {
+                    format!(
+                        "Backup if low on time — touches {} set{}",
+                        quick.touched_sets.len(),
+                        plural(quick.touched_sets.len() as u32)
+                    )
+                },
                 table_sets,
                 quick,
             );
@@ -380,11 +407,15 @@ pub fn recommend_strategies(
                     quick.tiles_played,
                     plural(quick.tiles_played)
                 ),
-                format!(
-                    "Fast under timer — touches {} table set{}",
-                    quick.touched_sets.len(),
-                    plural(quick.touched_sets.len() as u32)
-                ),
+                if quick.touched_sets.is_empty() {
+                    "Fast under timer — pure rack play".to_string()
+                } else {
+                    format!(
+                        "Fast under timer — touches {} table set{}",
+                        quick.touched_sets.len(),
+                        plural(quick.touched_sets.len() as u32)
+                    )
+                },
                 table_sets,
                 quick,
             );
@@ -428,13 +459,24 @@ pub fn recommend_strategies(
                     plural(primary.move_plan.total_drags),
                     primary.rack_after.deadwood_points
                 )
+            } else if primary.solution.touched_sets.is_empty() {
+                let ns = primary.solution.new_sets.len().max(1) as u32;
+                format!(
+                    "{} drag{} · {} new set{} · {} pts left",
+                    primary.move_plan.total_drags,
+                    plural(primary.move_plan.total_drags),
+                    ns,
+                    plural(ns),
+                    primary.rack_after.deadwood_points
+                )
             } else {
+                let ts = primary.solution.touched_sets.len() as u32;
                 format!(
                     "{} drag{} across {} set{} · {} pts left",
                     primary.move_plan.total_drags,
                     plural(primary.move_plan.total_drags),
-                    primary.solution.touched_sets.len().max(1),
-                    plural(primary.solution.touched_sets.len().max(1) as u32),
+                    ts,
+                    plural(ts),
                     primary.rack_after.deadwood_points
                 )
             }
@@ -483,6 +525,38 @@ fn recommend_initial_meld(
             tip: format_no_move_tip(rack, &rack_now),
             rack_now,
             plans: Vec::new(),
+        };
+    }
+
+    // Emptying the entire rack on the opening meld wins immediately — always rank Win first!
+    if full_meld.remaining_rack.is_empty() {
+        let win_plan = make_plan(
+            PlanKind::Win,
+            "Win Now",
+            format!(
+                "Clears 30-pt rule and empties your rack ({} tile{}, {} pts)",
+                full_meld.tiles_played,
+                plural(full_meld.tiles_played),
+                full_meld.points_played
+            ),
+            table_sets,
+            full_meld,
+        );
+        let ns = win_plan.solution.new_sets.len() as u32;
+        let tip = format!(
+            "{} drag{} into {} new set{}.",
+            win_plan.move_plan.total_drags,
+            plural(win_plan.move_plan.total_drags),
+            ns,
+            plural(ns)
+        );
+        return StrategicAdvice {
+            mode: GameMode::InitialMeld,
+            playable: true,
+            headline: "Winning move!".to_string(),
+            tip,
+            rack_now,
+            plans: vec![win_plan],
         };
     }
 
@@ -567,6 +641,10 @@ fn find_quick_one_set_play(
     rack: &[Tile],
     allow_rack_joker: bool,
 ) -> Option<SolveResult> {
+    // Require all existing table sets to be parseable so untouched sets stay consistent in full_table
+    if table_sets.iter().any(|s| TileSet::try_from_tiles(s).is_none()) {
+        return None;
+    }
     let eff_rack: Vec<Tile> = if allow_rack_joker {
         rack.to_vec()
     } else {
@@ -694,7 +772,11 @@ fn format_no_move_tip(rack: &[Tile], health: &RackHealth) -> String {
     }
     let mut parts = vec![format!("{} penalty pts in rack", health.deadwood_points)];
     if health.jokers_held > 0 {
-        parts.push(format!("{} Joker ready", health.jokers_held));
+        parts.push(format!(
+            "{} Joker{} ready",
+            health.jokers_held,
+            plural(health.jokers_held)
+        ));
     }
     if health.connected_tiles > 0 {
         parts.push(format!("{} paired tiles", health.connected_tiles));

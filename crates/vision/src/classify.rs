@@ -23,15 +23,29 @@ pub fn extract_glyph_vector(
     w: u32,
     h: u32,
 ) -> Option<([f32; TEMPLATE_LEN], Color)> {
-    if w < 8 || h < 12 {
+    if w < 8 || h < 12 || img_w == 0 {
+        return None;
+    }
+    let img_h = (rgba.len() / 4) / (img_w as usize);
+    if img_h == 0 || (x as usize) >= (img_w as usize) || (y as usize) >= img_h {
         return None;
     }
 
-    // Upper glyph crop (excludes outer bevel and bottom "Rummikub" embossed text)
-    let cx0 = x + ((w as f32) * 0.05).floor() as u32;
-    let cx1 = (x + ((w as f32) * 0.95).ceil() as u32).max(cx0 + 1);
-    let cy0 = y + ((h as f32) * 0.04).floor() as u32;
-    let cy1 = (y + ((h as f32) * 0.65).ceil() as u32).max(cy0 + 1);
+    // Upper glyph crop (excludes outer bevel and bottom "Rummikub" embossed text),
+    // safely clamped to the RGBA buffer bounds.
+    let max_x = img_w;
+    let max_y = img_h as u32;
+    let cx0 = (x + ((w as f32) * 0.05).floor() as u32).min(max_x.saturating_sub(1));
+    let cx1 = (x + ((w as f32) * 0.95).ceil() as u32)
+        .max(cx0 + 1)
+        .min(max_x);
+    let cy0 = (y + ((h as f32) * 0.04).floor() as u32).min(max_y.saturating_sub(1));
+    let cy1 = (y + ((h as f32) * 0.65).ceil() as u32)
+        .max(cy0 + 1)
+        .min(max_y);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
     let cw = (cx1 - cx0) as usize;
     let ch = (cy1 - cy0) as usize;
     let n_px = cw * ch;

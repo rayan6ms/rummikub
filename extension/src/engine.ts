@@ -32,7 +32,11 @@ export function initEngine(wasmUrl?: string): Promise<void> {
       }
       const bytes = await resp.arrayBuffer();
       await initWasm({ module_or_path: bytes });
-    })();
+    })().catch((err) => {
+      // Never leave a rejected promise cached permanently so Retry Scan can recover
+      wasmReady = null;
+      throw err;
+    });
   }
   return wasmReady;
 }

@@ -14,7 +14,7 @@ A ground-up rewrite of the Rummikub assistant for `rummikub-apps.com` — replac
 
 ## Strategy Modes
 
-- **Smart (default):** Finds winning plays first; otherwise holds rack Jokers unless spending one unlocks ≥ 2 extra tiles, minimizes board edits, evaluates remaining deadwood & hand synergy, and offers a **Quick (≤1 set)** fallback when the optimal play is complex under the turn clock.
+- **Normal (`smart`, default):** Finds winning plays first; otherwise holds rack Jokers unless spending one unlocks ≥ 2 extra tiles, minimizes board edits, evaluates remaining deadwood & hand synergy, and offers a **Quick (≤1 set)** fallback when the optimal play is complex under the turn clock.
 - **30pt:** Enforces the official 30-point initial meld rule (valuing Jokers at their exact substituted number) and prefers clearing 30 points without spending a Joker when possible.
 - **Endgame:** Switches priority to shedding maximum penalty deadwood (including burning Jokers before an opponent goes out and sticks you with −30).
 
@@ -31,7 +31,7 @@ A ground-up rewrite of the Rummikub assistant for `rummikub-apps.com` — replac
    - Enable **Developer mode**
    - Click **Load unpacked** and select `extension/dist/`
 3. Open `https://rummikub-apps.com/` and start a match:
-   - **Auto-turn (on by default):** Detects your green avatar turn ring and solves **once** automatically when your turn begins (never interrupts mid-drag, and clears stale overlays automatically when your turn ends). Also auto-switches from **`30pt`** → **`Smart`** once your opening meld is laid down.
+   - **Auto-turn (on by default):** Detects your green avatar turn ring and solves **once** automatically when your turn begins (never interrupts mid-drag, and clears stale overlays automatically when your turn ends). Also auto-switches from **`30pt`** → **`Normal`** once your opening meld is laid down.
    - **`Space` / `D` / `→`** — Check off current step and advance live arrows (left-hand ergonomic while dragging with mouse)
    - **`A` / `←`** — Previous step
    - **`S`** — Manual scan & solve anytime

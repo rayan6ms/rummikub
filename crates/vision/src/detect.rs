@@ -117,7 +117,7 @@ pub fn detect_turn_state(rgba: &[u8], width: u32, height: u32) -> TurnState {
     let (my_green, my_red) =
         sample_avatar_ring_fractions(rgba, w, h, (0.0, 0.14, 0.72, 0.97), stride);
     let is_my_turn = my_green >= 0.007;
-    let is_low_time = my_red >= 0.005;
+    let is_low_time = my_red >= 0.008;
 
     // 3. Check standard opponent avatar positions (top-left, top-center, top-right, mid-left)
     //    for an unmistakable bright green active-turn ring.
@@ -166,7 +166,7 @@ fn sample_avatar_ring_fractions(
             let b = rgba[off + 2] as i32;
             if g >= 145 && (g - r) >= 42 && (g - b) >= 32 {
                 green_px += 1;
-            } else if r >= 195 && (r - g) >= 100 && (r - b) >= 100 {
+            } else if r >= 205 && g <= 75 && b <= 75 && (r - g) >= 135 && (r - b) >= 135 {
                 red_px += 1;
             }
             samples += 1;
@@ -570,12 +570,16 @@ fn median_f32(mut vals: Vec<f32>) -> f32 {
     vals[vals.len() / 2]
 }
 
-fn sort_tiles_reading_order(tiles: &mut [DetectedTile]) {
-    if tiles.len() <= 1 {
-        return;
+fn assign_rows_and_sort(tiles: &mut [DetectedTile]) -> (Vec<usize>, f32, f32) {
+    if tiles.is_empty() {
+        return (Vec::new(), 16.0, 20.0);
     }
-    let med_h = median_f32(tiles.iter().map(|t| t.bbox.h as f32).collect()).max(16.0);
-    let row_tol = med_h * 0.48;
+    let med_w = median_f32(tiles.iter().map(|t| t.bbox.w as f32).collect()).max(16.0);
+    let med_h = median_f32(tiles.iter().map(|t| t.bbox.h as f32).collect()).max(20.0);
+    if tiles.len() == 1 {
+        return (vec![0], med_w, med_h);
+    }
+    let row_tol = med_h * 0.46;
 
     // Sort by y first, assign row indices, then sort by (row, x)
     tiles.sort_by(|a, b| a.bbox.cy().total_cmp(&b.bbox.cy()));
@@ -594,30 +598,35 @@ fn sort_tiles_reading_order(tiles: &mut [DetectedTile]) {
         .zip(tiles.iter().cloned())
         .collect();
     indexed.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.bbox.x.cmp(&b.bbox.x)));
-    for (dst, (_, src)) in tiles.iter_mut().zip(indexed) {
+    let mut sorted_rows = Vec::with_capacity(indexed.len());
+    for (dst, (r, src)) in tiles.iter_mut().zip(indexed) {
+        sorted_rows.push(r);
         *dst = src;
     }
+    (sorted_rows, med_w, med_h)
+}
+
+fn sort_tiles_reading_order(tiles: &mut [DetectedTile]) {
+    let _ = assign_rows_and_sort(tiles);
 }
 
 fn group_table_sets(mut tiles: Vec<DetectedTile>) -> Vec<DetectedSet> {
     if tiles.is_empty() {
         return Vec::new();
     }
-    let med_w = median_f32(tiles.iter().map(|t| t.bbox.w as f32).collect()).max(16.0);
-    let med_h = median_f32(tiles.iter().map(|t| t.bbox.h as f32).collect()).max(20.0);
-    let row_tol = med_h * 0.45;
+    let (row_ids, med_w, med_h) = assign_rows_and_sort(&mut tiles);
+    let row_tol = med_h * 0.46;
     let gap_thresh = med_w * 0.42;
-
-    sort_tiles_reading_order(&mut tiles);
 
     let mut sets: Vec<DetectedSet> = Vec::new();
     let mut cur: Vec<DetectedTile> = Vec::new();
+    let mut cur_row: Option<usize> = None;
 
-    for tile in tiles {
-        let start_new = if let Some(prev) = cur.last() {
+    for (tile, row_id) in tiles.into_iter().zip(row_ids) {
+        let start_new = if let (Some(prev), Some(prev_row)) = (cur.last(), cur_row) {
             let dy = (tile.bbox.cy() - prev.bbox.cy()).abs();
             let gap = (tile.bbox.x as f32) - ((prev.bbox.x + prev.bbox.w) as f32);
-            dy > row_tol || gap > gap_thresh
+            row_id != prev_row || dy > row_tol || gap > gap_thresh || gap < -(med_w * 0.5)
         } else {
             false
         };
@@ -629,6 +638,7 @@ fn group_table_sets(mut tiles: Vec<DetectedTile>) -> Vec<DetectedSet> {
                 bbox,
             });
         }
+        cur_row = Some(row_id);
         cur.push(tile);
     }
 
@@ -695,13 +705,55 @@ fn find_vertical_splits(rgba: &[u8], img_w: u32, bbox: BBox, rows: u32) -> Vec<u
 }
 
 /// Auto-heal single-tile glyph ambiguities on table sets using Rummikub set grammar,
-/// and return user-facing warnings for any remaining invalid sets or deck overflows (>2 copies).
+/// avoiding deck-overflowing substitutions, and return user-facing warnings for any
+/// remaining invalid sets or deck overflows (>2 copies).
 fn heal_and_validate_table_sets(
     table_sets: &mut [DetectedSet],
     rack_tiles: &[DetectedTile],
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut invalid_count = 0usize;
+
+    // Precompute global deck counts across table + rack so healing never creates >2 copies
+    let mut counts = [[0u8; 4]; 13];
+    let mut jokers = 0u8;
+    let add_count = |tile: Tile, counts: &mut [[u8; 4]; 13], jokers: &mut u8| match tile {
+        Tile::Number { color, value } if (1..=13).contains(&value) => {
+            counts[(value - 1) as usize][color as usize] =
+                counts[(value - 1) as usize][color as usize].saturating_add(1);
+        }
+        Tile::Joker { .. } => {
+            *jokers = jokers.saturating_add(1);
+        }
+        _ => {}
+    };
+    let sub_count = |tile: Tile, counts: &mut [[u8; 4]; 13], jokers: &mut u8| match tile {
+        Tile::Number { color, value } if (1..=13).contains(&value) => {
+            counts[(value - 1) as usize][color as usize] =
+                counts[(value - 1) as usize][color as usize].saturating_sub(1);
+        }
+        Tile::Joker { .. } => {
+            *jokers = jokers.saturating_sub(1);
+        }
+        _ => {}
+    };
+    let current_count = |tile: Tile, counts: &[[u8; 4]; 13], jokers: u8| -> u8 {
+        match tile {
+            Tile::Number { color, value } if (1..=13).contains(&value) => {
+                counts[(value - 1) as usize][color as usize]
+            }
+            Tile::Joker { .. } => jokers,
+            _ => 0,
+        }
+    };
+
+    for dt in table_sets
+        .iter()
+        .flat_map(|s| s.tiles.iter())
+        .chain(rack_tiles.iter())
+    {
+        add_count(dt.tile, &mut counts, &mut jokers);
+    }
 
     for set in table_sets.iter_mut() {
         let raw: Vec<Tile> = set.tiles.iter().map(|t| t.tile).collect();
@@ -710,10 +762,18 @@ fn heal_and_validate_table_sets(
         }
 
         // Try substituting any single tile with its 2nd or 3rd NCC template candidate
-        let mut best_fix: Option<(usize, Tile, f32)> = None;
+        let mut best_fix: Option<(usize, Tile, f32, f32)> = None;
         for (pos, dt) in set.tiles.iter().enumerate() {
             for &(alt_tile, alt_conf) in &dt.alternatives {
                 if alt_conf < 0.68 {
+                    continue;
+                }
+                // Reject heals that would push a tile's global count above the 2-copy deck limit
+                let same_bucket = match (dt.tile, alt_tile) {
+                    (Tile::Joker { .. }, Tile::Joker { .. }) => true,
+                    (a, b) => a == b,
+                };
+                if !same_bucket && current_count(alt_tile, &counts, jokers) >= 2 {
                     continue;
                 }
                 let mut trial = raw.clone();
@@ -723,17 +783,22 @@ fn heal_and_validate_table_sets(
                     let score = alt_conf - (dt.confidence - alt_conf) * 0.5;
                     let take = match best_fix {
                         None => true,
-                        Some((_, _, best_sc)) => score > best_sc,
+                        Some((_, _, _, best_sc)) => score > best_sc,
                     };
                     if take {
-                        best_fix = Some((pos, alt_tile, score));
+                        best_fix = Some((pos, alt_tile, alt_conf, score));
                     }
                 }
             }
         }
 
-        if let Some((pos, healed_tile, _)) = best_fix {
+        if let Some((pos, healed_tile, healed_conf, _)) = best_fix {
+            let prev_tile = set.tiles[pos].tile;
+            sub_count(prev_tile, &mut counts, &mut jokers);
+            add_count(healed_tile, &mut counts, &mut jokers);
             set.tiles[pos].tile = healed_tile;
+            set.tiles[pos].confidence = healed_conf;
+            set.tiles[pos].margin = 0.0;
         } else {
             invalid_count += 1;
         }
@@ -746,24 +811,6 @@ fn heal_and_validate_table_sets(
         ));
     }
 
-    // Check deck multiplicity across table + rack (max 2 copies of any numbered tile, max 2 jokers)
-    let mut counts = [[0u8; 4]; 13];
-    let mut jokers = 0u8;
-    for dt in table_sets
-        .iter()
-        .flat_map(|s| s.tiles.iter())
-        .chain(rack_tiles.iter())
-    {
-        match dt.tile {
-            Tile::Number { color, value } if (1..=13).contains(&value) => {
-                counts[(value - 1) as usize][color as usize] += 1;
-            }
-            Tile::Joker { .. } => {
-                jokers += 1;
-            }
-            _ => {}
-        }
-    }
     if jokers > 2 {
         warnings.push(format!(
             "Scan saw {jokers} jokers (max 2) — press S or fix in ⚙"
@@ -785,4 +832,121 @@ fn heal_and_validate_table_sets(
     }
 
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rummikub_solver::{Color, Tile};
+
+    fn make_tile(code: &str, x: u32, y: u32, w: u32, h: u32) -> DetectedTile {
+        DetectedTile {
+            tile: Tile::parse(code).unwrap(),
+            bbox: BBox { x, y, w, h },
+            confidence: 0.9,
+            margin: 0.2,
+            alternatives: default_alternatives(),
+        }
+    }
+
+    #[test]
+    fn group_table_sets_never_merges_across_wrapped_rows() {
+        // Row 0 drifts down slightly from y=100 to y=115; Row 1 starts at y=126 on the far left.
+        // Row 0's rightmost tile and Row 1's leftmost tile have |dy| = 11 <= 0.46*50,
+        // so without row_id / negative-gap checks they would erroneously merge!
+        let tiles = vec![
+            make_tile("1_R", 200, 100, 36, 50),
+            make_tile("2_R", 238, 100, 36, 50),
+            make_tile("3_R", 276, 100, 36, 50),
+            make_tile("7_B", 760, 115, 36, 50),
+            make_tile("8_B", 798, 115, 36, 50),
+            make_tile("9_B", 836, 115, 36, 50),
+            make_tile("4_K", 200, 126, 36, 50),
+            make_tile("5_K", 238, 126, 36, 50),
+            make_tile("6_K", 276, 126, 36, 50),
+        ];
+        let sets = group_table_sets(tiles);
+        assert_eq!(sets.len(), 3);
+        let codes: Vec<Vec<String>> = sets
+            .iter()
+            .map(|s| s.tiles.iter().map(|t| t.tile.code()).collect())
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                vec!["1_R", "2_R", "3_R"],
+                vec!["7_B", "8_B", "9_B"],
+                vec!["4_K", "5_K", "6_K"],
+            ]
+        );
+    }
+
+    #[test]
+    fn healing_avoids_deck_overflow_and_updates_confidence() {
+        // Two copies of 8_R already exist on the table.
+        // Set 2 has [6_R, 7_R, 9_R] where 9_R has runner-up 8_R (would overflow to 3x 8_R!).
+        // Healing MUST reject 8_R instead of creating a 3rd copy.
+        let mut sets = vec![
+            DetectedSet {
+                tiles: vec![
+                    make_tile("8_R", 100, 100, 36, 50),
+                    make_tile("8_B", 138, 100, 36, 50),
+                    make_tile("8_K", 176, 100, 36, 50),
+                ],
+                bbox: BBox { x: 100, y: 100, w: 112, h: 50 },
+            },
+            DetectedSet {
+                tiles: vec![
+                    make_tile("8_R", 300, 100, 36, 50),
+                    make_tile("8_Y", 338, 100, 36, 50),
+                    make_tile("8_K", 376, 100, 36, 50),
+                ],
+                bbox: BBox { x: 300, y: 100, w: 112, h: 50 },
+            },
+            DetectedSet {
+                tiles: vec![
+                    make_tile("6_R", 100, 200, 36, 50),
+                    make_tile("7_R", 138, 200, 36, 50),
+                    DetectedTile {
+                        tile: Tile::Number { color: Color::Red, value: 9 },
+                        bbox: BBox { x: 176, y: 200, w: 36, h: 50 },
+                        confidence: 0.72,
+                        margin: 0.02,
+                        alternatives: [
+                            (Tile::Number { color: Color::Red, value: 8 }, 0.71),
+                            (Tile::Number { color: Color::Red, value: 3 }, 0.50),
+                        ],
+                    },
+                ],
+                bbox: BBox { x: 100, y: 200, w: 112, h: 50 },
+            },
+        ];
+        let warnings = heal_and_validate_table_sets(&mut sets, &[]);
+        assert_eq!(sets[2].tiles[2].tile, Tile::Number { color: Color::Red, value: 9 });
+        assert!(warnings.iter().any(|w| w.contains("looked incomplete")));
+        assert!(!warnings.iter().any(|w| w.contains("3× 8_R")));
+
+        // When 8_R is NOT at deck cap, healing succeeds and updates confidence to alt_conf
+        let mut healable = vec![DetectedSet {
+            tiles: vec![
+                make_tile("6_R", 100, 200, 36, 50),
+                make_tile("7_R", 138, 200, 36, 50),
+                DetectedTile {
+                    tile: Tile::Number { color: Color::Red, value: 9 },
+                    bbox: BBox { x: 176, y: 200, w: 36, h: 50 },
+                    confidence: 0.90,
+                    margin: 0.08,
+                    alternatives: [
+                        (Tile::Number { color: Color::Red, value: 8 }, 0.82),
+                        (Tile::Number { color: Color::Red, value: 3 }, 0.50),
+                    ],
+                },
+            ],
+            bbox: BBox { x: 100, y: 200, w: 112, h: 50 },
+        }];
+        let warnings2 = heal_and_validate_table_sets(&mut healable, &[]);
+        assert!(warnings2.is_empty());
+        assert_eq!(healable[0].tiles[2].tile, Tile::Number { color: Color::Red, value: 8 });
+        assert!((healable[0].tiles[2].confidence - 0.82).abs() < 1e-6);
+    }
 }

@@ -376,7 +376,11 @@ fn solve_dp_inner(
                                 let delta_rack_j = new_rack_j - prev_rack_j;
 
                                 let delta_pts = (played_real as u16) * val
-                                    + if initial_meld { (j_run as u16) * val } else { 0 };
+                                    + if initial_meld {
+                                        (j_run as u16) * val
+                                    } else {
+                                        (delta_rack_j as u16) * 30
+                                    };
                                 let new_pts_cap = if initial_meld {
                                     pts_cap.saturating_add(delta_pts.min(30) as u8).min(30)
                                 } else {
@@ -471,7 +475,11 @@ fn solve_dp_inner(
                     let new_rack_j = new_j_used.saturating_sub(table_jokers);
                     let delta_rack_j = new_rack_j - prev_rack_j;
 
-                    let delta_pts = if initial_meld { (jg as u16) * val } else { 0 };
+                    let delta_pts = if initial_meld {
+                        (jg as u16) * val
+                    } else {
+                        (delta_rack_j as u16) * 30
+                    };
                     let new_pts_cap = if initial_meld {
                         pts_cap.saturating_add(delta_pts.min(30) as u8).min(30)
                     } else {
@@ -571,12 +579,11 @@ fn solve_dp_inner(
         cur_outer = prev_outer;
     }
 
-    // Build concrete TileSets forward from n = 0..13
-    let mut joker_pool: Vec<JokerColor> = available_jokers.to_vec();
-    let mut next_joker = || {
-        Tile::Joker {
-            color: joker_pool.pop().unwrap_or(JokerColor::Black),
-        }
+    // Build concrete TileSets forward from n = 0..13, consuming jokers FIFO so
+    // unlocked table jokers are always placed before rack jokers (matching split_rack order).
+    let mut joker_iter = available_jokers.iter().copied();
+    let mut next_joker = || Tile::Joker {
+        color: joker_iter.next().unwrap_or(JokerColor::Black),
     };
 
     let mut sets: Vec<TileSet> = Vec::new();

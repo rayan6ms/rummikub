@@ -8,7 +8,8 @@ import {
 import { SolverHud } from "./hud";
 import { CanvasOverlay } from "./overlay";
 import { EDGE_PAD, getDockNeeded } from "./step-tracker";
-import type { BoardDetection, GameMode, RunAnalysis, Tile } from "./types";
+import { tileCode } from "./types";
+import type { BBox, BoardDetection, DetectedTile, GameMode, RunAnalysis, Tile } from "./types";
 
 export interface MountConfig {
   wasmUrl?: string;
@@ -102,6 +103,10 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   let manualOverride: { tableSets: Tile[][]; rack: Tile[] } | null = null;
   let prevTurnRackCount: number | null = null;
   let busy = false;
+  let autoTurnEnabled = initialAutoTurn;
+  let analysisEpoch = 0;
+  let pollEpoch = 0;
+  let pollInFlight = false;
   let pollTimer: number | null = null;
   let settleTimer: number | null = null;
   let retryTimer: number | null = null;
@@ -228,51 +233,153 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   };
 
   /**
-   * Patches manual tile edits back onto the detected bounding boxes so overlay arrows
-   * still originate from the corrected tile's exact on-screen slot.
+   * Patches manual tile edits back onto detected bounding boxes using tile-code multiset
+   * matching first (so deleting/inserting a tile doesn't shift unrelated tiles onto wrong boxes),
+   * and resets confidence/margin for manually edited tiles.
    */
+  const patchTileListWithOriginals = (
+    editedTiles: Tile[],
+    origTiles: readonly DetectedTile[],
+    fallbackBBox: BBox,
+  ): DetectedTile[] => {
+    const usedOrig = new Set<number>();
+    const matchedOrig: (DetectedTile | null)[] = editedTiles.map((tile) => {
+      const code = tileCode(tile);
+      for (let i = 0; i < origTiles.length; i++) {
+        if (usedOrig.has(i)) continue;
+        if (tileCode(origTiles[i].tile) === code) {
+          usedOrig.add(i);
+          return origTiles[i];
+        }
+      }
+      return null;
+    });
+
+    return editedTiles.map((tile, idx) => {
+      const exact = matchedOrig[idx];
+      if (exact) {
+        return {
+          tile,
+          bbox: exact.bbox,
+          confidence: 1,
+          margin: 1,
+        };
+      }
+      // Fall back to the positional slot if unused, otherwise the nearest remaining slot
+      let slot: DetectedTile | null = null;
+      if (idx < origTiles.length && !usedOrig.has(idx)) {
+        usedOrig.add(idx);
+        slot = origTiles[idx];
+      } else {
+        for (let i = 0; i < origTiles.length; i++) {
+          if (!usedOrig.has(i)) {
+            usedOrig.add(i);
+            slot = origTiles[i];
+            break;
+          }
+        }
+      }
+      return {
+        tile,
+        bbox: slot ? slot.bbox : fallbackBBox,
+        confidence: 1,
+        margin: 1,
+      };
+    });
+  };
+
+  const unionBBoxes = (boxes: readonly BBox[], fallback: BBox): BBox => {
+    if (boxes.length === 0) return fallback;
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const b of boxes) {
+      minX = Math.min(minX, b.x);
+      minY = Math.min(minY, b.y);
+      maxX = Math.max(maxX, b.x + b.w);
+      maxY = Math.max(maxY, b.y + b.h);
+    }
+    return {
+      x: minX,
+      y: minY,
+      w: Math.max(1, maxX - minX),
+      h: Math.max(1, maxY - minY),
+    };
+  };
+
   const patchDetectionWithManualTiles = (
     base: BoardDetection,
     tableSets: Tile[][],
     rack: Tile[],
   ): BoardDetection => {
+    const usedOrigSets = new Set<number>();
+    const defaultTableBBox: BBox = {
+      x: Math.round(base.width * 0.5),
+      y: Math.round(base.rack_top_y * 0.45),
+      w: 42,
+      h: 56,
+    };
+
     const patchedTable = tableSets.map((set, sIdx) => {
-      const origSet = base.table_sets[sIdx];
-      const fallbackTileBBox = origSet?.tiles[origSet.tiles.length - 1]?.bbox ?? {
-        x: Math.round(base.width * 0.5),
-        y: Math.round(base.rack_top_y * 0.45),
-        w: 42,
-        h: 56,
-      };
-      const tiles = set.map((tile, tIdx) => {
-        const origTile = origSet?.tiles[tIdx];
-        return {
-          tile,
-          bbox: origTile ? origTile.bbox : fallbackTileBBox,
-          confidence: origTile ? origTile.confidence : 1,
-          margin: origTile ? origTile.margin : 1,
-        };
-      });
-      const bbox = origSet ? origSet.bbox : fallbackTileBBox;
+      // Match the best original table set by tile-code overlap (so deleting a set doesn't shift all later sets)
+      let bestOrigIdx: number | null = null;
+      let bestOverlap = 0;
+      const wantedCounts = new Map<string, number>();
+      for (const t of set) {
+        const c = tileCode(t);
+        wantedCounts.set(c, (wantedCounts.get(c) ?? 0) + 1);
+      }
+      for (let oi = 0; oi < base.table_sets.length; oi++) {
+        if (usedOrigSets.has(oi)) continue;
+        const rem = new Map(wantedCounts);
+        let overlap = 0;
+        for (const dt of base.table_sets[oi].tiles) {
+          const c = tileCode(dt.tile);
+          const n = rem.get(c) ?? 0;
+          if (n > 0) {
+            rem.set(c, n - 1);
+            overlap += 1;
+          }
+        }
+        if (overlap > bestOverlap) {
+          bestOverlap = overlap;
+          bestOrigIdx = oi;
+        }
+      }
+      if (bestOrigIdx === null && sIdx < base.table_sets.length && !usedOrigSets.has(sIdx)) {
+        bestOrigIdx = sIdx;
+      }
+      const origSet = bestOrigIdx !== null ? base.table_sets[bestOrigIdx] : undefined;
+      if (bestOrigIdx !== null) {
+        usedOrigSets.add(bestOrigIdx);
+      }
+      const fallbackTileBBox =
+        origSet?.tiles[origSet.tiles.length - 1]?.bbox ?? defaultTableBBox;
+      const tiles = patchTileListWithOriginals(
+        set,
+        origSet?.tiles ?? [],
+        fallbackTileBBox,
+      );
+      const bbox = unionBBoxes(
+        tiles.map((t) => t.bbox),
+        origSet ? origSet.bbox : fallbackTileBBox,
+      );
       return { tiles, bbox };
     });
 
-    const fallbackRackBBox =
+    const fallbackRackBBox: BBox =
       base.rack_tiles[base.rack_tiles.length - 1]?.bbox ?? {
         x: Math.round(base.width * 0.5),
         y: Math.round(base.rack_top_y + 12),
         w: 42,
         h: 56,
       };
-    const patchedRack = rack.map((tile, rIdx) => {
-      const origTile = base.rack_tiles[rIdx];
-      return {
-        tile,
-        bbox: origTile ? origTile.bbox : fallbackRackBBox,
-        confidence: origTile ? origTile.confidence : 1,
-        margin: origTile ? origTile.margin : 1,
-      };
-    });
+    const patchedRack = patchTileListWithOriginals(
+      rack,
+      base.rack_tiles,
+      fallbackRackBBox,
+    );
 
     return {
       ...base,
@@ -289,14 +396,18 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   ): GameMode => {
     const rackCount = detection.rack_tiles.length;
 
-    // 1. Empty table always requires a 30pt initial meld
+    // 1. Empty table always requires a 30pt initial meld (even if a stale Endgame mode lingered)
     if (
       detection.table_sets.length === 0 &&
-      currentMode === "smart" &&
+      currentMode !== "initial_meld" &&
       !userManuallyPickedMode
     ) {
       hud.setMode("initial_meld");
-      hud.setModeNotice("Empty table — switched to 30pt opening mode.");
+      hud.setModeNotice(
+        autoTurnEnabled
+          ? "Empty table — switched to 30pt opening mode."
+          : "Empty table — switched to 30pt opening mode (switch to Normal after melding).",
+      );
       if (isNewTurn || prevTurnRackCount === null) {
         prevTurnRackCount = rackCount;
       }
@@ -344,11 +455,13 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       );
       return null;
     }
+    const epoch = ++analysisEpoch;
     busy = true;
     hud.setBusy(true);
     hud.setTurnStatus("solving");
     try {
       await initEngine(config.wasmUrl);
+      if (epoch !== analysisEpoch) return null;
       overlay.attach(canvas);
       ensureCanvasObserved(canvas);
       const analysis = await analyzeCanvas(
@@ -356,6 +469,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
         hud.getMode(),
         (det, curMode) => resolveEffectiveMode(det, curMode, fromAutoTurn),
       );
+      if (epoch !== analysisEpoch) return null;
       lastDetection = analysis.detection;
       lastAnalysis = analysis;
       manualOverride = null;
@@ -377,13 +491,33 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
         cancelRetryTimer();
         retryTimer = window.setTimeout(() => {
           retryTimer = null;
-          if (!wasMyTurn || busy || manualOverride) return;
+          if (
+            epoch !== analysisEpoch ||
+            !wasMyTurn ||
+            busy ||
+            manualOverride ||
+            !lastAnalysis
+          ) {
+            return;
+          }
           void (async () => {
             const c = findGameCanvas();
             if (!c) return;
+            busy = true;
             try {
-              const retry = await analyzeCanvas(c, hud.getMode());
-              if (!wasMyTurn || manualOverride) return;
+              const retry = await analyzeCanvas(
+                c,
+                hud.getMode(),
+                (det, curMode) => resolveEffectiveMode(det, curMode, false),
+              );
+              if (
+                epoch !== analysisEpoch ||
+                !wasMyTurn ||
+                manualOverride ||
+                !lastAnalysis
+              ) {
+                return;
+              }
               if (retry.detection.warnings.length < prevWarnCount) {
                 lastDetection = retry.detection;
                 lastAnalysis = retry;
@@ -396,14 +530,21 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
               }
             } catch {
               // Keep original scan result if silent retry fails
+            } finally {
+              busy = false;
             }
           })();
         }, 650);
       }
       return analysis;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      hud.showError(`Solve error: ${msg}`);
+      if (epoch === analysisEpoch) {
+        const msg = err instanceof Error ? err.message : String(err);
+        hud.setTurnStatus(
+          wasMyTurn ? "ready" : autoTurnEnabled ? "waiting" : "paused",
+        );
+        hud.showError(`Solve error: ${msg}`);
+      }
       return null;
     } finally {
       busy = false;
@@ -418,41 +559,52 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   ): Promise<void> => {
     if (!lastDetection || !lastAnalysis || busy) return;
     cancelRetryTimer();
+    const epoch = ++analysisEpoch;
+    const baseDetection = lastDetection;
+    const baseVisionMs = lastAnalysis.visionMs;
     if (overrideTable && overrideRack) {
       manualOverride = { tableSets: overrideTable, rack: overrideRack };
     }
+    const activeOverride = manualOverride;
     const tableSets =
-      manualOverride?.tableSets ??
-      lastDetection.table_sets.map((s) => s.tiles.map((t) => t.tile));
+      activeOverride?.tableSets ??
+      baseDetection.table_sets.map((s) => s.tiles.map((t) => t.tile));
     const rack =
-      manualOverride?.rack ?? lastDetection.rack_tiles.map((t) => t.tile);
+      activeOverride?.rack ?? baseDetection.rack_tiles.map((t) => t.tile);
+    busy = true;
     try {
       const { advice, solveMs } = await reRecommendBoard(tableSets, rack, mode);
-      const effectiveDetection: BoardDetection = manualOverride
+      if (epoch !== analysisEpoch) return;
+      const effectiveDetection: BoardDetection = activeOverride
         ? patchDetectionWithManualTiles(
-            lastDetection,
-            manualOverride.tableSets,
-            manualOverride.rack,
+            baseDetection,
+            activeOverride.tableSets,
+            activeOverride.rack,
           )
-        : lastDetection;
+        : baseDetection;
       const updated: RunAnalysis = {
         detection: effectiveDetection,
         advice,
-        visionMs: lastAnalysis.visionMs,
+        visionMs: baseVisionMs,
         solveMs,
       };
       lastAnalysis = updated;
-      const initialStep = hud.renderAnalysis(updated, manualOverride !== null);
+      const initialStep = hud.renderAnalysis(updated, activeOverride !== null);
       overlay.setVisible(!hud.isCollapsed());
       overlay.render(effectiveDetection, advice.plans[0] ?? null);
       overlay.setStepState(initialStep, hud.getCompletedSteps(), false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      hud.showError(`Strategy error: ${msg}`);
+      if (epoch === analysisEpoch) {
+        const msg = err instanceof Error ? err.message : String(err);
+        hud.showError(`Strategy error: ${msg}`);
+      }
+    } finally {
+      busy = false;
     }
   };
 
   const clearTurnState = (): void => {
+    analysisEpoch += 1;
     wasMyTurn = false;
     turnEndStreak = 0;
     cancelRetryTimer();
@@ -469,6 +621,9 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   };
 
   const setAutoTurn = (enabled: boolean): void => {
+    autoTurnEnabled = enabled;
+    const myPollEpoch = ++pollEpoch;
+    pollInFlight = false;
     if (pollTimer !== null) {
       window.clearInterval(pollTimer);
       pollTimer = null;
@@ -489,18 +644,21 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     lobbyMissStreak = 0;
     hud.setTurnStatus("lobby");
     pollTimer = window.setInterval(() => {
-      if (busy) return;
+      if (busy || pollInFlight) return;
       const canvas = findGameCanvas();
       if (!canvas) return;
       ensureCanvasObserved(canvas);
 
+      pollInFlight = true;
       void checkCanvasTurnState(canvas)
         .then((turn) => {
+          if (myPollEpoch !== pollEpoch) return;
           if (!turn.in_match) {
             if (wasInMatch || wasMyTurn) {
               // Debounce 3 polls (1.2s) so brief modals/animations never reset an active match
               lobbyMissStreak += 1;
               if (lobbyMissStreak < 3) return;
+              analysisEpoch += 1;
               wasInMatch = false;
               wasMyTurn = false;
               sawLobby = true;
@@ -515,10 +673,13 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
                 settleTimer = null;
               }
               hud.setMode("smart");
+              savePrefs({ mode: "smart" });
               hud.setModeNotice(null);
               hud.setTurnStatus("lobby");
               overlay.clear();
               hud.clearResult();
+              lastDetection = null;
+              lastAnalysis = null;
               hud.setCollapsed(true);
             } else {
               sawLobby = true;
@@ -553,6 +714,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
             if (settleTimer !== null) window.clearTimeout(settleTimer);
             settleTimer = window.setTimeout(() => {
               settleTimer = null;
+              if (myPollEpoch !== pollEpoch || !wasMyTurn) return;
               void runSolve({ fromAutoTurn: true, allowWarningRetry: true });
             }, 450);
           } else if (wasMyTurn) {
@@ -576,7 +738,12 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
             hud.setTurnStatus("waiting");
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (myPollEpoch === pollEpoch) {
+            pollInFlight = false;
+          }
+        });
     }, 400);
   };
 
@@ -586,6 +753,8 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
         void runSolve();
       },
       onClear: () => {
+        analysisEpoch += 1;
+        cancelRetryTimer();
         overlay.clear();
         hud.clearResult();
         lastDetection = null;
@@ -600,6 +769,10 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       onRedock: () => {
         const c = findGameCanvas();
         if (c) syncDockLayout(c);
+      },
+      onUserDrag: () => {
+        resetContainerTransform();
+        overlay.syncRect();
       },
       onModeChange: (mode) => {
         userManuallyPickedMode = true;
@@ -634,12 +807,20 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   );
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
 
     if (isEditableKeyboardEvent(e) || hud.isEditorFocused()) {
       if (e.code === "Escape") {
         e.preventDefault();
         hud.closeEditor();
+      }
+      return;
+    }
+
+    if (hud.isEditorOpen()) {
+      if (e.code === "Escape") {
+        e.preventDefault();
+        hud.handleEscape();
       }
       return;
     }
@@ -666,6 +847,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
         e.preventDefault();
         return;
       }
+      analysisEpoch += 1;
       cancelRetryTimer();
       overlay.clear();
       hud.clearResult();
@@ -702,6 +884,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       hud.setActiveStep(stepIdx);
     },
     destroy: () => {
+      analysisEpoch += 1;
       setAutoTurn(false);
       canvasObserver?.disconnect();
       resetContainerTransform();

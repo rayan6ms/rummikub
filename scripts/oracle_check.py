@@ -83,7 +83,7 @@ def build_ilp_sets():
 
 S_MAT, SET_PTS = build_ilp_sets()
 N_SETS = S_MAT.shape[1]
-TILE_VALS = np.array([(i // 4) + 1 if i < 52 else 0 for i in range(NUM_TILES)], dtype=float)
+TILE_VALS = np.array([(i // 4) + 1 if i < 52 else 30 for i in range(NUM_TILES)], dtype=float)
 
 
 def solve_milp(table_sets, rack, objective="max_tiles", initial_meld=False):

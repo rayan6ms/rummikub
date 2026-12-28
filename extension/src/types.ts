@@ -219,7 +219,7 @@ export function isValidTileSet(tiles: readonly Tile[]): boolean {
     (t): t is Extract<Tile, { kind: "number" }> => t.kind === "number",
   );
   const jokers = tiles.length - numbers.length;
-  if (numbers.length === 0) return tiles.length <= 4;
+  if (numbers.length === 0) return false;
 
   // Check group: 3-4 tiles, same number, distinct colors
   if (tiles.length <= 4) {

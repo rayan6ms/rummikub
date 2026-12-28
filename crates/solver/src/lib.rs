@@ -25,6 +25,14 @@ pub fn solve_board(
     options: SolveOptions,
 ) -> SolveResult {
     let rack_counts = TileCounts::from_tiles(rack);
+    let all_table_tiles: Vec<Tile> = table_sets.iter().flatten().copied().collect();
+    let total_table_counts = TileCounts::from_tiles(&all_table_tiles);
+
+    // Guard against impossible >2 copies of any tile (e.g. scan glitch or manual typo)
+    // in both initial meld and normal play.
+    if has_deck_overflow(&total_table_counts, &rack_counts) {
+        return unplayable_result(table_sets, rack);
+    }
 
     if options.initial_meld {
         let rack_jokers: Vec<JokerColor> = rack
@@ -77,16 +85,7 @@ pub fn solve_board(
         return result;
     }
 
-    // Normal play: collect all table tiles
-    let all_table_tiles: Vec<Tile> = table_sets.iter().flatten().copied().collect();
-    let total_table_counts = TileCounts::from_tiles(&all_table_tiles);
-
-    // Guard against impossible >2 copies of any tile (e.g. scan glitch or manual typo)
-    if has_deck_overflow(&total_table_counts, &rack_counts) {
-        return unplayable_result(table_sets, rack);
-    }
-
-    // Pass 1: ultra-fast score-only solve to find global optimum
+    // Normal play: pass 1 ultra-fast score-only solve to find global optimum
     let Some(target_score) = solve_dp_score_only(
         &total_table_counts,
         &rack_counts,
@@ -204,18 +203,20 @@ pub fn verify_solution(
         return Err("played_from_rack + remaining_rack != rack".to_string());
     }
 
-    // 3. Tile conservation
+    // 3. Tile conservation (including exact joker color identity)
     if options.initial_meld {
         let played_c = TileCounts::from_tiles(&result.played_from_rack);
-        let new_c = TileCounts::from_tiles(
-            &result
-                .new_sets
-                .iter()
-                .flat_map(|s| s.tiles().iter().copied())
-                .collect::<Vec<_>>(),
-        );
+        let new_tiles: Vec<Tile> = result
+            .new_sets
+            .iter()
+            .flat_map(|s| s.tiles().iter().copied())
+            .collect();
+        let new_c = TileCounts::from_tiles(&new_tiles);
         if played_c != new_c {
             return Err("initial meld new_sets tiles != played_from_rack".to_string());
+        }
+        if count_joker_colors(&result.played_from_rack) != count_joker_colors(&new_tiles) {
+            return Err("initial meld joker color mismatch".to_string());
         }
         let pts: u32 = result.new_sets.iter().map(TileSet::points).sum();
         if pts < 30 {
@@ -224,20 +225,24 @@ pub fn verify_solution(
     } else {
         // Touched table tiles + played rack tiles == new_sets tiles
         let mut expected = TileCounts::from_tiles(&result.played_from_rack);
+        let mut expected_tiles = result.played_from_rack.clone();
         for &idx in &result.touched_sets {
             expected.add_counts(&TileCounts::from_tiles(&table_sets[idx]));
+            expected_tiles.extend_from_slice(&table_sets[idx]);
         }
-        let actual = TileCounts::from_tiles(
-            &result
-                .new_sets
-                .iter()
-                .flat_map(|s| s.tiles().iter().copied())
-                .collect::<Vec<_>>(),
-        );
+        let actual_tiles: Vec<Tile> = result
+            .new_sets
+            .iter()
+            .flat_map(|s| s.tiles().iter().copied())
+            .collect();
+        let actual = TileCounts::from_tiles(&actual_tiles);
         if expected != actual {
             return Err(format!(
                 "tile conservation failed: expected {expected:?}, got {actual:?}"
             ));
+        }
+        if count_joker_colors(&expected_tiles) != count_joker_colors(&actual_tiles) {
+            return Err("joker color conservation failed".to_string());
         }
 
         // Kept + touched must partition 0..table_sets.len()
@@ -247,6 +252,23 @@ pub fn verify_solution(
     }
 
     Ok(())
+}
+
+fn count_joker_colors(tiles: &[Tile]) -> (usize, usize) {
+    let mut black = 0usize;
+    let mut red = 0usize;
+    for &t in tiles {
+        match t {
+            Tile::Joker {
+                color: JokerColor::Black,
+            } => black += 1,
+            Tile::Joker {
+                color: JokerColor::Red,
+            } => red += 1,
+            _ => {}
+        }
+    }
+    (black, red)
 }
 
 fn has_deck_overflow(table: &TileCounts, rack: &TileCounts) -> bool {
@@ -369,7 +391,7 @@ pub(crate) fn split_rack(rack: &[Tile], played_real: &[[u8; 4]; 13], jokers_play
 
     for &tile in rack {
         match tile {
-            Tile::Number { color, value } => {
+            Tile::Number { color, value } if (1..=13).contains(&value) => {
                 let slot = &mut need_real[(value - 1) as usize][color as usize];
                 if *slot > 0 {
                     *slot -= 1;
@@ -377,6 +399,9 @@ pub(crate) fn split_rack(rack: &[Tile], played_real: &[[u8; 4]; 13], jokers_play
                 } else {
                     remaining.push(tile);
                 }
+            }
+            Tile::Number { .. } => {
+                remaining.push(tile);
             }
             Tile::Joker { .. } => {
                 if need_jokers > 0 {
@@ -658,5 +683,118 @@ mod tests {
         assert_eq!(plan.steps.len(), 2);
         // 2 placement drags + 1 genuine cycle parking drag = 3 total physical drags
         assert_eq!(plan.total_drags, 3);
+    }
+
+    #[test]
+    fn initial_meld_and_pure_rack_compile_create_set_steps() {
+        let rack_im = parse_set(&["10_R", "10_B", "10_K", "1_R", "2_R", "3_R"]);
+        let im = recommend_strategies(&[], &rack_im, GameMode::InitialMeld);
+        assert!(im.playable);
+        assert_eq!(im.plans[0].kind, PlanKind::Win);
+        assert_eq!(im.plans[0].move_plan.steps.len(), 2);
+        assert_eq!(im.plans[0].move_plan.total_drags, 6);
+
+        let table = vec![parse_set(&["1_B", "2_B", "3_B"])];
+        let rack_pr = parse_set(&["10_R", "10_B", "10_K", "9_Y"]);
+        let pr = recommend_strategies(&table, &rack_pr, GameMode::Smart);
+        assert!(pr.playable);
+        assert!(pr.plans[0].solution.touched_sets.is_empty());
+        assert_eq!(pr.plans[0].move_plan.steps.len(), 1);
+        assert_eq!(pr.plans[0].move_plan.total_drags, 3);
+    }
+
+    #[test]
+    fn endgame_dumps_30pt_joker_over_low_number_tile() {
+        let table = vec![parse_set(&["5_R", "5_B", "5_K"])];
+        let rack = parse_set(&["5_Y", "0_K", "1_B", "2_K"]);
+        let endgame = recommend_strategies(&table, &rack, GameMode::Endgame);
+        assert!(endgame.playable);
+        assert_eq!(endgame.plans[0].solution.jokers_played, 1);
+        assert_eq!(endgame.plans[0].solution.played_from_rack, parse_set(&["0_K"]));
+        assert_eq!(endgame.plans[0].rack_after.deadwood_points, 8);
+    }
+
+    #[test]
+    fn joker_color_identity_preserved_in_solution_and_modify_set() {
+        let table = vec![parse_set(&["7_R", "7_B", "7_Y"])];
+        let rack = parse_set(&["0_K", "0_R"]);
+        let endgame = recommend_strategies(&table, &rack, GameMode::Endgame);
+        assert!(endgame.playable);
+        let plan = &endgame.plans[0];
+        assert_eq!(plan.solution.played_from_rack, parse_set(&["0_K"]));
+        assert_eq!(plan.solution.remaining_rack, parse_set(&["0_R"]));
+        assert!(verify_solution(
+            &table,
+            &rack,
+            &plan.solution,
+            SolveOptions {
+                objective: Objective::MaxPoints,
+                ..SolveOptions::default()
+            }
+        )
+        .is_ok());
+        match &plan.move_plan.steps[0] {
+            MoveStep::ModifySet { after, added, .. } => {
+                assert_eq!(added.len(), 1);
+                assert_eq!(added[0].tile, Tile::joker(JokerColor::Black));
+                assert!(after.tiles().contains(&Tile::joker(JokerColor::Black)));
+                assert!(!after.tiles().contains(&Tile::joker(JokerColor::Red)));
+            }
+            other => panic!("expected ModifySet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn initial_meld_ranks_win_above_hold_joker() {
+        let rack = parse_set(&["10_R", "10_B", "10_K", "0_K"]);
+        let advice = recommend_strategies(&[], &rack, GameMode::InitialMeld);
+        assert!(advice.playable);
+        assert_eq!(advice.plans[0].kind, PlanKind::Win);
+        assert!(advice.plans[0].solution.remaining_rack.is_empty());
+        assert_eq!(advice.plans[0].move_plan.steps.len(), 1);
+        assert_eq!(advice.plans[0].move_plan.total_drags, 4);
+    }
+
+    #[test]
+    fn initial_meld_rejects_deck_overflow_and_invalid_values_never_panic() {
+        let opts = SolveOptions {
+            objective: Objective::MaxTiles,
+            initial_meld: true,
+            minimize_disruption: true,
+        };
+        let table = vec![
+            parse_set(&["10_R", "11_R", "12_R"]),
+            parse_set(&["10_R", "10_B", "10_K"]),
+        ];
+        let rack_overflow = parse_set(&["10_R", "10_Y", "10_B"]);
+        assert!(!solve_board(&table, &rack_overflow, opts).playable);
+
+        let rack_triple = parse_set(&["10_R", "10_R", "10_R", "11_R", "12_R"]);
+        assert!(!solve_board(&[], &rack_triple, opts).playable);
+
+        // Out-of-range tile values (e.g. from external JSON) must never panic split_rack
+        let mut bad_rack = parse_set(&["10_R", "11_R", "12_R"]);
+        bad_rack.push(Tile::Number {
+            color: Color::Red,
+            value: 0,
+        });
+        bad_rack.push(Tile::Number {
+            color: Color::Blue,
+            value: 99,
+        });
+        let res = solve_board(&[], &bad_rack, SolveOptions::default());
+        assert!(res.playable);
+        assert_eq!(res.tiles_played, 3);
+        assert_eq!(res.remaining_rack.len(), 2);
+    }
+
+    #[test]
+    fn try_from_tiles_rejects_joker_before_one_and_scrambled_runs() {
+        assert!(TileSet::try_from_tiles(&parse_set(&["0_K", "1_R", "2_R"])).is_none());
+        assert!(TileSet::try_from_tiles(&parse_set(&["12_R", "13_R", "0_K"])).is_none());
+        assert!(TileSet::try_from_tiles(&parse_set(&["7_R", "6_R", "8_R"])).is_none());
+        assert!(TileSet::try_from_tiles(&parse_set(&["0_K", "0_R", "0_K"])).is_none());
+        assert!(TileSet::try_from_tiles(&parse_set(&["2_K", "0_R", "4_K"])).is_some());
+        assert!(TileSet::try_from_tiles(&parse_set(&["6_R", "5_R", "4_R"])).is_some());
     }
 }

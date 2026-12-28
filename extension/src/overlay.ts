@@ -359,6 +359,21 @@ export class CanvasOverlay {
     const usedRack = new Set<number>();
     const usedTableTiles = new Set<string>();
 
+    // Pre-consume tiles already dragged in earlier completed steps so duplicate
+    // rack tiles (e.g. two 7_R) or dual jokers highlight the remaining physical tile.
+    if (this.plan) {
+      for (let sIdx = 0; sIdx < stepIdx; sIdx++) {
+        if (!this.completedSteps.has(sIdx)) continue;
+        const prevStep = this.plan.move_plan.steps[sIdx];
+        if (!prevStep) continue;
+        const prevTransfers =
+          prevStep.kind === "modify_set" ? prevStep.added : prevStep.transfers;
+        for (const tr of prevTransfers) {
+          this.locateSourceTile(det, tr.from, tr.tile, usedRack, usedTableTiles);
+        }
+      }
+    }
+
     if (step.kind === "modify_set") {
       const dstSet = det.table_sets[step.anchor_set_idx];
       if (!dstSet) return;
@@ -578,20 +593,27 @@ export class CanvasOverlay {
         y: dropZone.y + dropZone.h / 2,
       };
       // Land on the outer rim of the drop zone facing the source tile
+      const edgePad = 6;
       const dstPt = pickEdgeStart(
         dropZone,
         srcTile.bbox.x + srcTile.bbox.w / 2,
         srcTile.bbox.y + srcTile.bbox.h / 2,
-        6,
+        edgePad,
       );
-      // Bias slightly toward the specific tile's slot X for clean non-overlapping arrowheads
-      const biasedDstX = dstPt.x * 0.45 + slotPt.x * 0.55;
-      const startPt = pickEdgeStart(srcTile.bbox, biasedDstX, dstPt.y);
+      // Only bias X toward the tile's slot when landing on the top or bottom horizontal rim;
+      // biasing X on the left/right vertical rim would pull the arrowhead inside the ghost tiles.
+      const onHorizontalEdge =
+        Math.abs(dstPt.y - (dropZone.y - edgePad)) < 1 ||
+        Math.abs(dstPt.y - (dropZone.y + dropZone.h + edgePad)) < 1;
+      const targetX = onHorizontalEdge
+        ? dstPt.x * 0.45 + slotPt.x * 0.55
+        : dstPt.x;
+      const startPt = pickEdgeStart(srcTile.bbox, targetX, dstPt.y);
 
       this.drawCurvedArrow(
         startPt.x,
         startPt.y,
-        biasedDstX,
+        targetX,
         dstPt.y,
         color,
         marker,
@@ -779,11 +801,16 @@ export class CanvasOverlay {
       }),
     );
 
-    // Header pill ("NEW SET · STEP N")
+    // Header pill ("NEW SET", or compact "NEW" on narrow 3-tile zones so it never collides with step badge)
     const pillH = Math.round(18 * scale);
-    const labelText = `NEW SET`;
-    const pillW = Math.round(68 * scale);
-    const px = zone.x + 8;
+    const tagS = Math.round(18 * scale);
+    const fullPillW = Math.round(68 * scale);
+    const compact = zone.w < fullPillW + tagS + 20;
+    const labelText = compact ? "NEW" : "NEW SET";
+    const pillW = compact
+      ? Math.max(Math.round(36 * scale), Math.min(fullPillW, zone.w - tagS - 18))
+      : fullPillW;
+    const px = zone.x + 6;
     const py = Math.max(2, zone.y - pillH + 5);
     this.svg.appendChild(
       el("rect", {
@@ -892,7 +919,6 @@ export class CanvasOverlay {
     });
 
     // Subtle step number tag on top-right
-    const tagS = Math.round(18 * scale);
     const sx = zone.x + zone.w - tagS - 6;
     this.svg.appendChild(
       el("circle", {
@@ -928,31 +954,50 @@ export class CanvasOverlay {
   ): DetectedTile | null {
     const wanted = tileCode(tile);
     if (source.kind === "rack") {
+      // Pass 1: exact tile code match (preserves 0_K vs 0_R identity)
       for (let i = 0; i < det.rack_tiles.length; i++) {
         if (usedRack.has(i)) continue;
         const rt = det.rack_tiles[i];
-        if (
-          tileCode(rt.tile) === wanted ||
-          (tile.kind === "joker" && rt.tile.kind === "joker")
-        ) {
+        if (tileCode(rt.tile) === wanted) {
           usedRack.add(i);
           return rt;
+        }
+      }
+      // Pass 2: fallback to any remaining joker
+      if (tile.kind === "joker") {
+        for (let i = 0; i < det.rack_tiles.length; i++) {
+          if (usedRack.has(i)) continue;
+          const rt = det.rack_tiles[i];
+          if (rt.tile.kind === "joker") {
+            usedRack.add(i);
+            return rt;
+          }
         }
       }
       return null;
     }
     const set = det.table_sets[source.set_idx];
     if (!set) return null;
+    // Pass 1: exact tile code match
     for (let i = 0; i < set.tiles.length; i++) {
       const key = `${source.set_idx}:${i}`;
       if (usedTableTiles.has(key)) continue;
       const dt = set.tiles[i];
-      if (
-        tileCode(dt.tile) === wanted ||
-        (tile.kind === "joker" && dt.tile.kind === "joker")
-      ) {
+      if (tileCode(dt.tile) === wanted) {
         usedTableTiles.add(key);
         return dt;
+      }
+    }
+    // Pass 2: fallback to any remaining joker in this set
+    if (tile.kind === "joker") {
+      for (let i = 0; i < set.tiles.length; i++) {
+        const key = `${source.set_idx}:${i}`;
+        if (usedTableTiles.has(key)) continue;
+        const dt = set.tiles[i];
+        if (dt.tile.kind === "joker") {
+          usedTableTiles.add(key);
+          return dt;
+        }
       }
     }
     return null;

@@ -295,4 +295,14 @@ mod tests {
             .collect();
         assert_eq!(got_rack, expected);
     }
+
+    #[test]
+    fn classify_tile_handles_out_of_bounds_without_panicking() {
+        let small = vec![200u8; 32 * 32 * 4];
+        assert!(extract_glyph_vector(&small, 0, 0, 0, 20, 20).is_none());
+        assert!(extract_glyph_vector(&small, 32, 40, 0, 20, 20).is_none());
+        assert!(extract_glyph_vector(&small, 32, 0, 40, 20, 20).is_none());
+        assert!(classify_tile(&small, 32, 20, 20, 40, 40).is_none());
+        assert!(classify_tile(&[], 32, 0, 0, 20, 20).is_none());
+    }
 }

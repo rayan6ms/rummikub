@@ -70,7 +70,7 @@ pub fn compile_move_plan(table_sets: &[Vec<Tile>], result: &SolveResult) -> Move
 
     // 2. Find optimal 1-to-1 anchoring (only anchor pairs sharing >= 2 tiles so
     //    we never call a 1-tile coincidence an "in-place edit")
-    let anchor_for_new = max_weight_anchor_matching(&overlap, 2);
+    let anchor_for_new = max_weight_anchor_matching(&overlap, nn, 2);
 
     let mut anchored_touched = vec![false; nt];
     for &opt_ti in &anchor_for_new {
@@ -112,6 +112,7 @@ pub fn compile_move_plan(table_sets: &[Vec<Tile>], result: &SolveResult) -> Move
         kept: Vec<Tile>,
         removed: Vec<Tile>,
         needed: Vec<Tile>,
+        needed_joker_slots: Vec<usize>,
     }
 
     let mut anchored_diffs: Vec<Option<AnchoredDiff>> = (0..nn).map(|_| None).collect();
@@ -120,7 +121,8 @@ pub fn compile_move_plan(table_sets: &[Vec<Tile>], result: &SolveResult) -> Move
             let set_idx = touched[ti];
             let before = &table_sets[set_idx];
             let mut after_set = new_sets[ni].clone();
-            let (kept, removed, needed) = multiset_diff_joker_aware(before, &mut after_set);
+            let (kept, removed, needed, needed_joker_slots) =
+                multiset_diff_joker_aware(before, &mut after_set);
             for &tile in &removed {
                 pool.push(TileTransfer {
                     tile,
@@ -134,6 +136,7 @@ pub fn compile_move_plan(table_sets: &[Vec<Tile>], result: &SolveResult) -> Move
                 kept,
                 removed,
                 needed,
+                needed_joker_slots,
             });
         }
     }
@@ -146,12 +149,19 @@ pub fn compile_move_plan(table_sets: &[Vec<Tile>], result: &SolveResult) -> Move
 
     // Anchored set edits first (most natural to execute in place!)
     for diff_opt in anchored_diffs {
-        let Some(diff) = diff_opt else {
+        let Some(mut diff) = diff_opt else {
             continue;
         };
         let mut added = Vec::with_capacity(diff.needed.len());
+        let mut joker_slot_cursor = 0usize;
         for tile in diff.needed {
             let transfer = take_from_pool(&pool, &mut pool_used, tile, Some(diff.set_idx), &[]);
+            if tile.is_joker()
+                && let Some(&slot) = diff.needed_joker_slots.get(joker_slot_cursor)
+            {
+                joker_slot_cursor += 1;
+                set_tile_at(&mut diff.after, slot, transfer.tile);
+            }
             added.push(transfer);
         }
         // Skip no-op or pure pull-only steps (the pulled tile is already moved by its destination step)
@@ -456,12 +466,12 @@ fn multiset_overlap(a: &[Tile], b: &[Tile]) -> usize {
     shared + a_jokers.min(b_jokers)
 }
 
-/// Compute `(kept, removed, needed)` while keeping any already-present Joker in `before`
-/// anchored in place and normalizing `after`'s displayed Joker color to match `before`.
+/// Compute `(kept, removed, needed, needed_joker_slots)` while keeping any already-present
+/// Joker in `before` anchored in place and normalizing `after`'s displayed Joker color.
 fn multiset_diff_joker_aware(
     before: &[Tile],
     after_set: &mut TileSet,
-) -> (Vec<Tile>, Vec<Tile>, Vec<Tile>) {
+) -> (Vec<Tile>, Vec<Tile>, Vec<Tile>, Vec<usize>) {
     let mut after_real: BTreeMap<Tile, usize> = BTreeMap::new();
     let mut after_joker_slots: Vec<usize> = Vec::new();
     for (idx, &t) in after_set.tiles().iter().enumerate() {
@@ -507,12 +517,14 @@ fn multiset_diff_joker_aware(
     }
 
     let mut needed = Vec::new();
-    for &t in after_set.tiles() {
+    let mut needed_joker_slots = Vec::new();
+    for (idx, &t) in after_set.tiles().iter().enumerate() {
         if t.is_joker() {
             if kept_jokers > 0 {
                 kept_jokers -= 1;
             } else {
                 needed.push(t);
+                needed_joker_slots.push(idx);
             }
         } else if let Some(c) = kept_real.get_mut(&t)
             && *c > 0
@@ -522,14 +534,17 @@ fn multiset_diff_joker_aware(
             needed.push(t);
         }
     }
-    (kept, removed, needed)
+    (kept, removed, needed, needed_joker_slots)
 }
 
 /// Maximum-weight bipartite matching mapping each `new_set` (0..nn) to at most one `touched_set` (0..nt).
 /// Uses exact branch-and-bound for small touched counts (<= 10) and greedy fallback for larger.
-fn max_weight_anchor_matching(overlap: &[Vec<usize>], min_weight: usize) -> Vec<Option<usize>> {
+fn max_weight_anchor_matching(
+    overlap: &[Vec<usize>],
+    nn: usize,
+    min_weight: usize,
+) -> Vec<Option<usize>> {
     let nt = overlap.len();
-    let nn = overlap.first().map_or(0, Vec::len);
     if nt == 0 || nn == 0 {
         return vec![None; nn];
     }

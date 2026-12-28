@@ -7,23 +7,48 @@
  * ever capturing a cleared black frame.
  */
 (() => {
-  const proto = HTMLCanvasElement.prototype;
-  const origGetContext = proto.getContext;
+  const flagKey = "__rummikubWebglHooked";
+  const globalObj = globalThis as Record<string, unknown>;
+  if (globalObj[flagKey]) return;
+  globalObj[flagKey] = true;
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (proto as any).getContext = function (
-    this: HTMLCanvasElement,
-    contextId: string,
-    options?: Record<string, unknown>,
-  ) {
-    if (
-      contextId === "webgl" ||
-      contextId === "webgl2" ||
-      contextId === "experimental-webgl"
+  function patchPrototype(proto: { getContext?: (...args: unknown[]) => unknown } | undefined): void {
+    if (!proto || typeof proto.getContext !== "function") return;
+    const origGetContext = proto.getContext;
+    proto.getContext = function (
+      this: unknown,
+      contextId: unknown,
+      options?: unknown,
+      ...rest: unknown[]
     ) {
-      const patched = Object.assign({}, options, { preserveDrawingBuffer: true });
-      return origGetContext.call(this, contextId as "webgl", patched);
-    }
-    return origGetContext.call(this, contextId as "2d", options);
-  };
+      if (
+        contextId === "webgl" ||
+        contextId === "webgl2" ||
+        contextId === "experimental-webgl"
+      ) {
+        const patched = Object.assign(
+          {},
+          typeof options === "object" && options !== null ? options : undefined,
+          { preserveDrawingBuffer: true },
+        );
+        return origGetContext.call(this, contextId, patched, ...rest);
+      }
+      return origGetContext.call(this, contextId, options, ...rest);
+    };
+  }
+
+  if (typeof HTMLCanvasElement !== "undefined") {
+    patchPrototype(
+      HTMLCanvasElement.prototype as unknown as {
+        getContext?: (...args: unknown[]) => unknown;
+      },
+    );
+  }
+  if (typeof OffscreenCanvas !== "undefined") {
+    patchPrototype(
+      OffscreenCanvas.prototype as unknown as {
+        getContext?: (...args: unknown[]) => unknown;
+      },
+    );
+  }
 })();

@@ -44,6 +44,7 @@ export interface HudCallbacks {
   onClear: () => void;
   onCollapseChange: (collapsed: boolean) => void;
   onRedock: () => void;
+  onUserDrag?: () => void;
   onModeChange: (mode: GameMode) => void;
   onSelectPlan: (planIdx: number) => void;
   onStepStateChange: (
@@ -1253,6 +1254,10 @@ export class SolverHud {
     return this.completedSteps;
   }
 
+  isEditorOpen(): boolean {
+    return this.editorOpen;
+  }
+
   isEditorFocused(): boolean {
     const active = this.shadow.activeElement;
     if (!(active instanceof HTMLElement)) return false;
@@ -1298,9 +1303,14 @@ export class SolverHud {
 
   /** Position cleanly beside the game canvas using shared responsive layout constants. */
   positionNearCanvas(canvas: HTMLCanvasElement): void {
-    if (this.userDragged) return;
+    if (this.userDragged) {
+      this.clampDockBounds();
+      return;
+    }
     const rect = canvas.getBoundingClientRect();
-    const dockW = getDockWidth(window.innerWidth);
+    const dockW = this.isCollapsed()
+      ? this.dock.offsetWidth || 120
+      : getDockWidth(window.innerWidth);
     const rightSpace = window.innerWidth - rect.right;
     const leftSpace = rect.left;
     const dockH = this.dock.offsetHeight || 320;
@@ -1325,6 +1335,20 @@ export class SolverHud {
       this.dock.style.right = `${EDGE_PAD}px`;
       this.dock.style.top = `${EDGE_PAD}px`;
     }
+    this.clampDockBounds();
+  }
+
+  /** Keep the dock inside the viewport even after expanding Settings / Fix Tiles / Overview. */
+  private clampDockBounds(): void {
+    const rect = this.dock.getBoundingClientRect();
+    let top = Number.isFinite(rect.top) ? Math.max(EDGE_PAD, Math.round(rect.top)) : EDGE_PAD;
+    const availBelow = window.innerHeight - top - EDGE_PAD;
+    if (!this.userDragged && this.dock.scrollHeight > availBelow && top > EDGE_PAD) {
+      top = Math.max(EDGE_PAD, window.innerHeight - this.dock.scrollHeight - EDGE_PAD);
+      this.dock.style.top = `${top}px`;
+    }
+    const maxH = Math.max(160, window.innerHeight - top - EDGE_PAD);
+    this.dock.style.maxHeight = `${maxH}px`;
   }
 
   setCollapsed(collapsed: boolean): void {
@@ -1390,8 +1414,15 @@ export class SolverHud {
       if (len === 1 && delta > 0) {
         this.completedSteps.add(0);
         this.allDone = true;
+      } else if (delta > 0) {
+        // Resume at the first uncompleted step rather than re-starting an already completed Step 1
+        let firstUncompleted = 0;
+        while (firstUncompleted < len && this.completedSteps.has(firstUncompleted)) {
+          firstUncompleted++;
+        }
+        this.activeStepIdx = firstUncompleted < len ? firstUncompleted : 0;
       } else {
-        this.activeStepIdx = delta > 0 ? 0 : len - 1;
+        this.activeStepIdx = len - 1;
       }
     } else if (delta > 0) {
       this.completedSteps.add(this.activeStepIdx);
@@ -1495,6 +1526,11 @@ export class SolverHud {
   }
 
   private renderBody(): void {
+    this.renderBodyContent();
+    this.clampDockBounds();
+  }
+
+  private renderBodyContent(): void {
     this.body.replaceChildren();
 
     if (this.settingsOpen) {
@@ -1626,10 +1662,14 @@ export class SolverHud {
       verdict.className = `verdict ${isWin ? "win" : "play"}`;
       verdict.setAttribute("role", "status");
       verdict.setAttribute("aria-live", "polite");
+      const deadwoodDrop = Math.max(
+        0,
+        advice.rack_now.deadwood_points - plan.rack_after.deadwood_points,
+      );
       const titleText =
         this.selectedPlanIdx === 0
           ? advice.headline
-          : formatSecondaryHeadline(plan);
+          : formatSecondaryHeadline(plan, deadwoodDrop);
       const subText =
         this.selectedPlanIdx === 0
           ? advice.tip
@@ -2202,8 +2242,18 @@ export class SolverHud {
     toggleMode.addEventListener("click", () => {
       if (this.editorMode === "visual") {
         this.syncDraftTextFromTiles();
+        this.draftInvalidTokens = [];
         this.editorMode = "text";
       } else {
+        const parsed = this.parseDraftText();
+        this.draftInvalidTokens = parsed.invalid;
+        if (parsed.invalid.length > 0) {
+          this.renderBody();
+          return;
+        }
+        this.draftTable = parsed.table;
+        this.draftRack = parsed.rack;
+        this.editorSelection = null;
         this.editorMode = "visual";
       }
       this.renderBody();
@@ -2433,33 +2483,15 @@ export class SolverHud {
       applyBtn.className = "mini-btn primary";
       applyBtn.textContent = "Re-solve Edited Board";
       applyBtn.addEventListener("click", () => {
-        const invalid: string[] = [];
-        const parsedTable: Tile[][] = [];
-        for (const line of this.draftTableText.split("\n")) {
-          const tokens = line.trim().split(/\s+/).filter(Boolean);
-          if (tokens.length === 0) continue;
-          const set: Tile[] = [];
-          for (const tok of tokens) {
-            const t = parseTileCode(tok);
-            if (!t) invalid.push(tok);
-            else set.push(t);
-          }
-          if (set.length > 0) parsedTable.push(set);
-        }
-        const parsedRack: Tile[] = [];
-        for (const tok of this.draftRackText.trim().split(/\s+/).filter(Boolean)) {
-          const t = parseTileCode(tok);
-          if (!t) invalid.push(tok);
-          else parsedRack.push(t);
-        }
-        this.draftInvalidTokens = invalid;
-        if (invalid.length > 0) {
+        const parsed = this.parseDraftText();
+        this.draftInvalidTokens = parsed.invalid;
+        if (parsed.invalid.length > 0) {
           this.renderBody();
           return;
         }
-        this.draftTable = parsedTable;
-        this.draftRack = parsedRack;
-        this.callbacks.onManualBoardApply(parsedTable, parsedRack);
+        this.draftTable = parsed.table;
+        this.draftRack = parsed.rack;
+        this.callbacks.onManualBoardApply(parsed.table, parsed.rack);
       });
 
       panel.appendChild(applyBtn);
@@ -2561,7 +2593,11 @@ export class SolverHud {
       if (sel.zone === "rack") {
         this.draftRack.splice(sel.tileIdx, 1);
       } else {
-        this.draftTable[sel.setIdx]?.splice(sel.tileIdx, 1);
+        const set = this.draftTable[sel.setIdx];
+        set?.splice(sel.tileIdx, 1);
+        if (set && set.length === 0) {
+          this.draftTable.splice(sel.setIdx, 1);
+        }
       }
       this.editorSelection = null;
       this.syncDraftTextFromTiles();
@@ -2580,6 +2616,33 @@ export class SolverHud {
     actions.append(delBtn, doneBtn);
     box.appendChild(actions);
     return box;
+  }
+
+  private parseDraftText(): {
+    table: Tile[][];
+    rack: Tile[];
+    invalid: string[];
+  } {
+    const invalid: string[] = [];
+    const table: Tile[][] = [];
+    for (const line of this.draftTableText.split("\n")) {
+      const tokens = line.trim().split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) continue;
+      const set: Tile[] = [];
+      for (const tok of tokens) {
+        const t = parseTileCode(tok);
+        if (!t) invalid.push(tok);
+        else set.push(t);
+      }
+      if (set.length > 0) table.push(set);
+    }
+    const rack: Tile[] = [];
+    for (const tok of this.draftRackText.trim().split(/\s+/).filter(Boolean)) {
+      const t = parseTileCode(tok);
+      if (!t) invalid.push(tok);
+      else rack.push(t);
+    }
+    return { table, rack, invalid };
   }
 
   private getDraftTile(sel: EditorSelection): Tile | null {
@@ -2620,7 +2683,11 @@ export class SolverHud {
     handle.addEventListener("pointerdown", (e) => {
       if ((e.target as HTMLElement).closest("button")) return;
       dragging = true;
+      const wasDragged = this.userDragged;
       this.userDragged = true;
+      if (!wasDragged) {
+        this.callbacks.onUserDrag?.();
+      }
       const rect = this.dock.getBoundingClientRect();
       offsetX = e.clientX - rect.left;
       offsetY = e.clientY - rect.top;
@@ -2641,6 +2708,7 @@ export class SolverHud {
       );
       this.dock.style.left = `${x}px`;
       this.dock.style.top = `${y}px`;
+      this.clampDockBounds();
     });
 
     handle.addEventListener("pointerup", (e) => {
@@ -2672,7 +2740,10 @@ function summarizeStepShort(
   return `New ${tiles}`;
 }
 
-function formatSecondaryHeadline(plan: StrategyPlan): string {
+function formatSecondaryHeadline(
+  plan: StrategyPlan,
+  deadwoodDrop: number,
+): string {
   switch (plan.kind) {
     case "win":
       return "Winning move!";
@@ -2683,7 +2754,7 @@ function formatSecondaryHeadline(plan: StrategyPlan): string {
     case "use_joker":
       return `Spend Joker — play ${plan.solution.tiles_played} tile${plan.solution.tiles_played === 1 ? "" : "s"}`;
     case "max_points":
-      return `Shed ${plan.solution.points_played} pts (${plan.solution.tiles_played} tiles)`;
+      return `Shed ${deadwoodDrop} pts (${plan.solution.tiles_played} tile${plan.solution.tiles_played === 1 ? "" : "s"})`;
     default:
       return `Play ${plan.solution.tiles_played} tile${plan.solution.tiles_played === 1 ? "" : "s"} (${plan.solution.points_played} pts)`;
   }

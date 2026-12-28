@@ -6,6 +6,7 @@ import initWasm, {
   check_turn_state,
   detect_only,
   recommend_only,
+  solve_only,
 } from "./wasm-pkg/rummikub_wasm.js";
 import {
   buildPlanProvenance,
@@ -51,15 +52,85 @@ describe("rummikub WASM strategy + vision bindings", () => {
     expect(endgame.plans[0].solution.jokers_played).toBe(1);
   });
 
-  it("enforces exact 30-point initial meld including joker face value", () => {
+  it("enforces exact 30-point initial meld including joker face value and compiles CreateSet steps", () => {
     const rack30 = ["9_R", "10_R", "0_K"].map((s) => parseTileCode(s)!);
     const ok = recommend_only([], rack30, "initial_meld") as StrategicAdvice;
     expect(ok.playable).toBe(true);
+    expect(ok.plans[0].kind).toBe("win");
     expect(ok.plans[0].solution.points_played).toBe(30);
+    expect(ok.plans[0].move_plan.steps.length).toBe(1);
+    expect(ok.plans[0].move_plan.total_drags).toBe(3);
 
     const rack27 = ["8_R", "9_R", "0_K"].map((s) => parseTileCode(s)!);
     const no = recommend_only([], rack27, "initial_meld") as StrategicAdvice;
     expect(no.playable).toBe(false);
+
+    // Non-winning multi-set initial meld must also compile non-empty CreateSet steps
+    const rackMulti = ["10_R", "10_B", "10_K", "1_R", "2_R", "3_R", "7_Y"].map(
+      (s) => parseTileCode(s)!,
+    );
+    const multi = recommend_only([], rackMulti, "initial_meld") as StrategicAdvice;
+    expect(multi.playable).toBe(true);
+    expect(multi.plans[0].move_plan.steps.length).toBe(2);
+    expect(multi.plans[0].move_plan.total_drags).toBe(6);
+
+    // Pure-rack Smart play on non-empty table must compile CreateSet steps
+    const pureSmart = recommend_only(
+      [["1_B", "2_B", "3_B"].map((s) => parseTileCode(s)!)],
+      ["10_R", "10_B", "10_K", "8_Y"].map((s) => parseTileCode(s)!),
+      "smart",
+    ) as StrategicAdvice;
+    expect(pureSmart.playable).toBe(true);
+    expect(pureSmart.plans[0].move_plan.steps.length).toBe(1);
+    expect(pureSmart.plans[0].move_plan.total_drags).toBe(3);
+
+    // Initial meld emptying rack with a joker must rank Win ahead of HoldJoker
+    const rackWinJ = ["10_R", "10_B", "10_K", "0_K"].map(
+      (s) => parseTileCode(s)!,
+    );
+    const winIm = recommend_only([], rackWinJ, "initial_meld") as StrategicAdvice;
+    expect(winIm.plans[0].kind).toBe("win");
+    expect(winIm.plans[0].solution.remaining_rack.length).toBe(0);
+    expect(winIm.plans[0].move_plan.total_drags).toBe(4);
+  });
+
+  it("dumps 30-pt joker in Endgame over low number tile and preserves exact joker colors", () => {
+    const table = [["5_R", "5_B", "5_K"].map((s) => parseTileCode(s)!)];
+    const rack = ["5_Y", "0_K", "1_B", "2_K"].map((s) => parseTileCode(s)!);
+    const endgame = recommend_only(table, rack, "endgame") as StrategicAdvice;
+    expect(endgame.playable).toBe(true);
+    expect(endgame.plans[0].solution.played_from_rack.map(tileCode)).toEqual([
+      "0_K",
+    ]);
+    expect(endgame.plans[0].rack_after.deadwood_points).toBe(8);
+
+    // Preserve 0_K vs 0_R identity in ModifySet.after & ModifySet.added
+    const table2 = [["7_R", "7_B", "7_Y"].map((s) => parseTileCode(s)!)];
+    const rack2 = ["0_K", "0_R"].map((s) => parseTileCode(s)!);
+    const eg2 = recommend_only(table2, rack2, "endgame") as StrategicAdvice;
+    expect(eg2.plans[0].solution.played_from_rack.map(tileCode)).toEqual(["0_K"]);
+    expect(eg2.plans[0].solution.remaining_rack.map(tileCode)).toEqual(["0_R"]);
+    const step0 = eg2.plans[0].move_plan.steps[0];
+    expect(step0.kind).toBe("modify_set");
+    if (step0.kind === "modify_set") {
+      expect(step0.added.map((a) => tileCode(a.tile))).toEqual(["0_K"]);
+      expect(step0.after.tiles.map(tileCode)).toContain("0_K");
+      expect(step0.after.tiles.map(tileCode)).not.toContain("0_R");
+    }
+
+    // Out-of-range Tile values must not panic WASM
+    const badRes = solve_only(
+      [],
+      [
+        { kind: "number", color: "Red", value: 0 },
+        parseTileCode("10_R")!,
+        parseTileCode("11_R")!,
+        parseTileCode("12_R")!,
+      ],
+      { objective: "max_tiles", initial_meld: false, minimize_disruption: true },
+    ) as { playable: boolean; tiles_played: number };
+    expect(badRes.playable).toBe(true);
+    expect(badRes.tiles_played).toBe(3);
   });
 
   it("detects game.png and compiles a winning step-by-step plan via WASM", () => {
@@ -153,6 +224,7 @@ describe("rummikub WASM strategy + vision bindings", () => {
     expect(isValidTileSet(["5_R", "5_B", "5_K"].map((s) => parseTileCode(s)!))).toBe(true);
     expect(isValidTileSet(["5_R", "5_R", "5_K"].map((s) => parseTileCode(s)!))).toBe(false);
     expect(isValidTileSet(["5_R", "6_R"].map((s) => parseTileCode(s)!))).toBe(false);
+    expect(isValidTileSet(["0_K", "0_R", "0_K"].map((s) => parseTileCode(s)!))).toBe(false);
   });
 
   it("tracks genuinely parked tiles when a cycle forces forward parking", () => {

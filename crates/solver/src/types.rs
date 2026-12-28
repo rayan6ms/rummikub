@@ -261,7 +261,8 @@ impl TileSet {
             }
         }
 
-        // Try Run: all non-joker tiles must share a single color and fit into consecutive slots.
+        // Try Run: all non-joker tiles must share a single color and fit consecutive slots
+        // in their detected order (ascending or descending, never teleporting jokers past 1 or 13).
         let mut color: Option<Color> = None;
         let mut positioned: Vec<(usize, u8)> = Vec::new();
         for (idx, &t) in raw.iter().enumerate() {
@@ -277,8 +278,9 @@ impl TileSet {
             }
         }
         let color = color?;
-        // Check if raw is already in ascending order (respecting joker positions)
         let &(first_idx, first_val) = positioned.first()?;
+
+        // Check ascending order preserving exact slot positions
         if (first_val as usize) > first_idx {
             let start = first_val - first_idx as u8;
             let set = TileSet::Run {
@@ -291,55 +293,23 @@ impl TileSet {
             }
         }
 
-        // Fallback: sort non-joker tiles and fill gaps with jokers
-        let mut numbers: Vec<u8> = raw
-            .iter()
-            .filter_map(|t| match t {
-                Tile::Number { value, .. } => Some(*value),
-                Tile::Joker { .. } => None,
-            })
-            .collect();
-        let mut jokers: Vec<Tile> = raw.iter().copied().filter(|t| t.is_joker()).collect();
-        numbers.sort_unstable();
-        if numbers.windows(2).any(|w| w[0] == w[1]) {
-            return None;
-        }
-        let min_v = *numbers.first()?;
-        let max_v = *numbers.last()?;
-        let span = (max_v - min_v + 1) as usize;
-        if span > raw.len() || raw.len() > 13 {
-            return None;
-        }
-        // Place extra jokers after max_v if possible, otherwise before min_v
-        let extra = raw.len() - span;
-        let room_after = (13 - max_v) as usize;
-        let add_after = extra.min(room_after);
-        let add_before = extra - add_after;
-        if (min_v as usize) <= add_before {
-            return None;
-        }
-        let start = min_v - add_before as u8;
-        let mut ordered = Vec::with_capacity(raw.len());
-        let mut num_iter = numbers.into_iter().peekable();
-        for offset in 0..raw.len() {
-            let v = start + offset as u8;
-            if num_iter.peek() == Some(&v) {
-                num_iter.next();
-                ordered.push(Tile::Number { color, value: v });
-            } else {
-                ordered.push(jokers.pop()?);
+        // Check descending order preserving exact slot positions (normalize to canonical ascending)
+        let reversed: Vec<Tile> = raw.iter().copied().rev().collect();
+        let rev_first_idx = raw.len() - 1 - positioned.last()?.0;
+        let rev_first_val = positioned.last()?.1;
+        if (rev_first_val as usize) > rev_first_idx {
+            let start = rev_first_val - rev_first_idx as u8;
+            let set = TileSet::Run {
+                color,
+                start,
+                tiles: reversed,
+            };
+            if set.is_valid() {
+                return Some(set);
             }
         }
-        let set = TileSet::Run {
-            color,
-            start,
-            tiles: ordered,
-        };
-        if set.is_valid() {
-            Some(set)
-        } else {
-            None
-        }
+
+        None
     }
 }
 
