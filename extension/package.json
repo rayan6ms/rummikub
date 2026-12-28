@@ -1,0 +1,20 @@
+{
+  "name": "rummikub-extension",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "cd .. && cargo build --profile wasm-release --target wasm32-unknown-unknown -p rummikub-wasm && wasm-bindgen --target web --out-dir extension/src/wasm-pkg target/wasm32-unknown-unknown/wasm-release/rummikub_wasm.wasm",
+    "build": "bun run scripts/build.ts",
+    "build:all": "bun run build:wasm && bun run build",
+    "lint": "oxlint src scripts",
+    "fmt": "oxfmt src scripts",
+    "typecheck": "bun x tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/chrome": "^0.1.33",
+    "typescript": "^5.9.3"
+  }
+}

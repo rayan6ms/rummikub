@@ -1,0 +1,698 @@
+use crate::types::{Color, JokerColor, Objective, Tile, TileSet};
+use rustc_hash::FxHashMap;
+
+/// Compact multiset counts of tiles (`counts[number_idx][color_idx]`, `jokers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TileCounts {
+    pub counts: [[u8; 4]; 13],
+    pub jokers: u8,
+}
+
+impl TileCounts {
+    pub fn from_tiles(tiles: &[Tile]) -> Self {
+        let mut out = Self::default();
+        for &t in tiles {
+            out.add_tile(t);
+        }
+        out
+    }
+
+    pub fn add_tile(&mut self, tile: Tile) {
+        match tile {
+            Tile::Number { color, value } if (1..=13).contains(&value) => {
+                self.counts[(value - 1) as usize][color as usize] =
+                    self.counts[(value - 1) as usize][color as usize].saturating_add(1);
+            }
+            Tile::Joker { .. } => {
+                self.jokers = self.jokers.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn sub_counts(&mut self, other: &Self) -> bool {
+        if self.jokers < other.jokers {
+            return false;
+        }
+        for n in 0..13 {
+            for c in 0..4 {
+                if self.counts[n][c] < other.counts[n][c] {
+                    return false;
+                }
+            }
+        }
+        self.jokers -= other.jokers;
+        for n in 0..13 {
+            for c in 0..4 {
+                self.counts[n][c] -= other.counts[n][c];
+            }
+        }
+        true
+    }
+
+    pub fn add_counts(&mut self, other: &Self) {
+        self.jokers = self.jokers.saturating_add(other.jokers);
+        for n in 0..13 {
+            for c in 0..4 {
+                self.counts[n][c] = self.counts[n][c].saturating_add(other.counts[n][c]);
+            }
+        }
+    }
+
+    pub fn total(&self) -> u32 {
+        let mut s = self.jokers as u32;
+        for row in &self.counts {
+            for &cnt in row {
+                s += cnt as u32;
+            }
+        }
+        s
+    }
+}
+
+/// Score tracked by the DP. Lexicographically compared according to `Objective`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Score {
+    pub tiles_played: u16,
+    pub points_played: u16,
+    pub jokers_played: u8,
+}
+
+impl Score {
+    #[inline]
+    pub fn better_than(self, other: Self, objective: Objective) -> bool {
+        match objective {
+            Objective::MaxTiles => {
+                if self.tiles_played != other.tiles_played {
+                    return self.tiles_played > other.tiles_played;
+                }
+                if self.jokers_played != other.jokers_played {
+                    return self.jokers_played < other.jokers_played;
+                }
+                self.points_played > other.points_played
+            }
+            Objective::MaxPoints => {
+                if self.points_played != other.points_played {
+                    return self.points_played > other.points_played;
+                }
+                if self.tiles_played != other.tiles_played {
+                    return self.tiles_played > other.tiles_played;
+                }
+                self.jokers_played < other.jokers_played
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DpSolution {
+    pub score: Score,
+    pub sets: Vec<TileSet>,
+    pub played_real: [[u8; 4]; 13],
+    pub jokers_played: u8,
+}
+
+// Bit layout for outer DP state (between numbers) in `u32`:
+// - bits 0..24: 4 colors × 6 bits `(r1: 2b, r2: 2b, r3: 2b)`
+// - bits 24..26: `j_used` (0..=2)
+// - bits 26..31: `pts_cap` (0..=30, used only when `initial_meld == true`)
+//
+// Inner micro-step state (during `c = 0..4` inside a single number `n`) in `u64`:
+// - low 32 bits: same layout as outer state
+// - bits 32..35: `g1` (0..=4)
+// - bits 35..38: `g2` (0..=4)
+
+#[inline]
+fn get_color_runs(state: u32, c: usize) -> (u8, u8, u8) {
+    let bits = (state >> (c * 6)) & 0x3F;
+    ((bits & 3) as u8, ((bits >> 2) & 3) as u8, ((bits >> 4) & 3) as u8)
+}
+
+#[inline]
+fn set_color_runs(state: u32, c: usize, r1: u8, r2: u8, r3: u8) -> u32 {
+    let shift = c * 6;
+    let cleared = state & !(0x3Fu32 << shift);
+    let packed = ((r1 & 3) as u32) | (((r2 & 3) as u32) << 2) | (((r3 & 3) as u32) << 4);
+    cleared | (packed << shift)
+}
+
+#[inline]
+fn get_j_used(state: u32) -> u8 {
+    ((state >> 24) & 3) as u8
+}
+
+#[inline]
+fn set_j_used(state: u32, j: u8) -> u32 {
+    (state & !(3u32 << 24)) | (((j & 3) as u32) << 24)
+}
+
+#[inline]
+fn get_pts_cap(state: u32) -> u8 {
+    ((state >> 26) & 31) as u8
+}
+
+#[inline]
+fn set_pts_cap(state: u32, pts: u8) -> u32 {
+    (state & !(31u32 << 26)) | (((pts.min(30) & 31) as u32) << 26)
+}
+
+#[inline]
+fn pack_inner(outer: u32, g1: u8, g2: u8) -> u64 {
+    (outer as u64) | ((g1 as u64) << 32) | ((g2 as u64) << 35)
+}
+
+#[inline]
+fn unpack_inner(inner: u64) -> (u32, u8, u8) {
+    (
+        inner as u32,
+        ((inner >> 32) & 7) as u8,
+        ((inner >> 35) & 7) as u8,
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColorDecision {
+    prev_state: u64,
+    played_real: u8,
+    in_g1: bool,
+    in_g2: bool,
+    j_run: u8,
+    ext3: u8,
+    start: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GroupCloseDecision {
+    prev_inner: u64,
+    jg1: u8,
+    jg2: u8,
+}
+
+/// Exact number-sweep DP solver.
+///
+/// Guarantees global optimality for `objective` (and exact `>= 30` points when `initial_meld` is true).
+/// Returns `None` if no valid board configuration exists.
+pub fn solve_dp(
+    table: &TileCounts,
+    rack: &TileCounts,
+    objective: Objective,
+    initial_meld: bool,
+    available_jokers: &[JokerColor],
+) -> Option<DpSolution> {
+    solve_dp_inner(table, rack, objective, initial_meld, Some(available_jokers))
+}
+
+/// Fast score-only DP pass (zero backpointer allocations) used during set-locking
+/// to test whether a subset of table sets can be locked untouched without losing optimality.
+pub fn solve_dp_score_only(
+    table: &TileCounts,
+    rack: &TileCounts,
+    objective: Objective,
+    initial_meld: bool,
+) -> Option<Score> {
+    solve_dp_inner(table, rack, objective, initial_meld, None).map(|s| s.score)
+}
+
+fn solve_dp_inner(
+    table: &TileCounts,
+    rack: &TileCounts,
+    objective: Objective,
+    initial_meld: bool,
+    reconstruct_jokers: Option<&[JokerColor]>,
+) -> Option<DpSolution> {
+    let want_bp = reconstruct_jokers.is_some();
+    let eff_table = if initial_meld {
+        TileCounts::default()
+    } else {
+        *table
+    };
+    let table_jokers = eff_table.jokers.min(2);
+    let total_jokers = (eff_table.jokers + rack.jokers).min(2);
+
+    // Precompute max available real tiles per (n, c) for lossless lookahead pruning
+    let mut max_real = [[0u8; 4]; 13];
+    for n in 0..13 {
+        for c in 0..4 {
+            max_real[n][c] = (eff_table.counts[n][c] + rack.counts[n][c]).min(2);
+        }
+    }
+
+    // Backpointer tables for reconstruction (allocated only when want_bp == true)
+    let mut color_bp: Vec<[FxHashMap<u64, (Score, ColorDecision)>; 4]> =
+        if want_bp { Vec::with_capacity(13) } else { Vec::new() };
+    let mut close_bp: Vec<FxHashMap<u32, (Score, GroupCloseDecision)>> =
+        if want_bp { Vec::with_capacity(13) } else { Vec::new() };
+
+    let mut outer: FxHashMap<u32, Score> = FxHashMap::default();
+    outer.insert(0u32, Score::default());
+
+    for n in 0..13 {
+        let val = (n + 1) as u16;
+
+        let mut inner: FxHashMap<u64, Score> = FxHashMap::default();
+        inner.reserve(outer.len());
+        for (&ost, &sc) in &outer {
+            inner.insert(pack_inner(ost, 0, 0), sc);
+        }
+
+        let mut step_color_bp: [FxHashMap<u64, (Score, ColorDecision)>; 4] = [
+            FxHashMap::default(),
+            FxHashMap::default(),
+            FxHashMap::default(),
+            FxHashMap::default(),
+        ];
+
+        for c in 0..4 {
+            let t_cnt = eff_table.counts[n][c].min(2);
+            let r_cnt = rack.counts[n][c].min(2 - t_cnt);
+            let next_real_1 = if n + 1 < 13 { max_real[n + 1][c] } else { 0 };
+            let next_real_2 = if n + 2 < 13 { max_real[n + 2][c] } else { 0 };
+
+            let mut next_inner: FxHashMap<u64, Score> = FxHashMap::default();
+            next_inner.reserve(inner.len());
+            let bp = &mut step_color_bp[c];
+
+            for (&ist, &sc) in &inner {
+                let (ost, g1, g2) = unpack_inner(ist);
+                let (r1, r2, r3) = get_color_runs(ost, c);
+                let j_used = get_j_used(ost);
+                let pts_cap = get_pts_cap(ost);
+                let j_rem = total_jokers - j_used;
+
+                for played_real in 0..=r_cnt {
+                    let avail_real = t_cnt + played_real;
+
+                    let group_choices: [(u8, bool, bool); 4] = [
+                        (0, false, false),
+                        (1, true, false),
+                        (1, false, true),
+                        (2, true, true),
+                    ];
+
+                    for &(to_groups, in_g1, in_g2) in &group_choices {
+                        if to_groups > avail_real {
+                            continue;
+                        }
+                        if in_g1 && !in_g2 && g1 >= 4 {
+                            continue;
+                        }
+                        if !in_g1 && in_g2 && (g2 >= g1 || g2 >= 4) {
+                            continue;
+                        }
+                        if in_g1 && in_g2 && (g1 >= 4 || g2 >= 4) {
+                            continue;
+                        }
+
+                        let ng1 = g1 + u8::from(in_g1);
+                        let ng2 = g2 + u8::from(in_g2);
+                        let rem_colors = (3 - c) as u8;
+                        let need_g1 = if ng1 == 0 { 0 } else { 3u8.saturating_sub(ng1 + rem_colors) };
+                        let need_g2 = if ng2 == 0 { 0 } else { 3u8.saturating_sub(ng2 + rem_colors) };
+                        if need_g1 + need_g2 > j_rem {
+                            continue;
+                        }
+
+                        let real_for_run = avail_real - to_groups;
+
+                        for j_run in 0..=j_rem {
+                            let rem_j_after = j_rem - j_run;
+                            if need_g1 + need_g2 > rem_j_after {
+                                break;
+                            }
+
+                            let u = real_for_run + j_run;
+                            if u < r1 + r2 {
+                                continue;
+                            }
+                            let extra = u - (r1 + r2);
+                            let max_ext3 = extra.min(r3);
+
+                            for ext3 in (0..=max_ext3).rev() {
+                                let start = extra - ext3;
+                                if start > 2 {
+                                    continue;
+                                }
+
+                                let nr1 = start;
+                                let nr2 = r1;
+                                let raw_nr3 = r2 + ext3;
+
+                                if n == 12 {
+                                    if nr1 > 0 || nr2 > 0 {
+                                        continue;
+                                    }
+                                } else if n == 11 {
+                                    if nr1 > 0 {
+                                        continue;
+                                    }
+                                    if nr2 > next_real_1 + rem_j_after {
+                                        continue;
+                                    }
+                                } else {
+                                    let max_at_n1 = next_real_1 + rem_j_after;
+                                    if nr1 + nr2 > max_at_n1 {
+                                        continue;
+                                    }
+                                    let j_forced_n1 = (nr1 + nr2).saturating_sub(next_real_1);
+                                    if nr1 > next_real_2 + (rem_j_after - j_forced_n1) {
+                                        continue;
+                                    }
+                                }
+
+                                let nr3 = if n == 12 {
+                                    0
+                                } else {
+                                    let max_at_n1 = next_real_1 + rem_j_after;
+                                    let room = max_at_n1.saturating_sub(nr1 + nr2);
+                                    raw_nr3.min(room).min(3)
+                                };
+
+                                let new_j_used = j_used + j_run;
+                                let prev_rack_j = j_used.saturating_sub(table_jokers);
+                                let new_rack_j = new_j_used.saturating_sub(table_jokers);
+                                let delta_rack_j = new_rack_j - prev_rack_j;
+
+                                let delta_pts = (played_real as u16) * val
+                                    + if initial_meld { (j_run as u16) * val } else { 0 };
+                                let new_pts_cap = if initial_meld {
+                                    pts_cap.saturating_add(delta_pts.min(30) as u8).min(30)
+                                } else {
+                                    0
+                                };
+
+                                let new_sc = Score {
+                                    tiles_played: sc.tiles_played
+                                        + (played_real as u16)
+                                        + (delta_rack_j as u16),
+                                    points_played: sc.points_played + delta_pts,
+                                    jokers_played: sc.jokers_played + delta_rack_j,
+                                };
+
+                                let mut nost = set_color_runs(ost, c, nr1, nr2, nr3);
+                                nost = set_j_used(nost, new_j_used);
+                                if initial_meld {
+                                    nost = set_pts_cap(nost, new_pts_cap);
+                                }
+                                let nist = pack_inner(nost, ng1, ng2);
+
+                                let replace = match next_inner.get(&nist) {
+                                    None => true,
+                                    Some(&cur) => new_sc.better_than(cur, objective),
+                                };
+                                if replace {
+                                    next_inner.insert(nist, new_sc);
+                                    if want_bp {
+                                        bp.insert(
+                                            nist,
+                                            (
+                                                new_sc,
+                                                ColorDecision {
+                                                    prev_state: ist,
+                                                    played_real,
+                                                    in_g1,
+                                                    in_g2,
+                                                    j_run,
+                                                    ext3,
+                                                    start,
+                                                },
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            inner = next_inner;
+        }
+
+        if want_bp {
+            color_bp.push(step_color_bp);
+        }
+
+        let mut next_outer: FxHashMap<u32, Score> = FxHashMap::default();
+        next_outer.reserve(inner.len());
+        let mut step_close_bp: FxHashMap<u32, (Score, GroupCloseDecision)> = FxHashMap::default();
+
+        for (&ist, &sc) in &inner {
+            let (ost, g1, g2) = unpack_inner(ist);
+            let j_used = get_j_used(ost);
+            let pts_cap = get_pts_cap(ost);
+            let j_rem = total_jokers - j_used;
+
+            for jg1 in 0..=j_rem {
+                let s1 = g1 + jg1;
+                if g1 == 0 {
+                    if jg1 > 0 {
+                        continue;
+                    }
+                } else if s1 != 3 && s1 != 4 {
+                    continue;
+                }
+
+                for jg2 in 0..=(j_rem - jg1) {
+                    let s2 = g2 + jg2;
+                    if g2 == 0 {
+                        if jg2 > 0 {
+                            continue;
+                        }
+                    } else if s2 != 3 && s2 != 4 {
+                        continue;
+                    }
+
+                    let jg = jg1 + jg2;
+                    let new_j_used = j_used + jg;
+                    let prev_rack_j = j_used.saturating_sub(table_jokers);
+                    let new_rack_j = new_j_used.saturating_sub(table_jokers);
+                    let delta_rack_j = new_rack_j - prev_rack_j;
+
+                    let delta_pts = if initial_meld { (jg as u16) * val } else { 0 };
+                    let new_pts_cap = if initial_meld {
+                        pts_cap.saturating_add(delta_pts.min(30) as u8).min(30)
+                    } else {
+                        0
+                    };
+
+                    let new_sc = Score {
+                        tiles_played: sc.tiles_played + (delta_rack_j as u16),
+                        points_played: sc.points_played + delta_pts,
+                        jokers_played: sc.jokers_played + delta_rack_j,
+                    };
+
+                    let mut nost = set_j_used(ost, new_j_used);
+                    if initial_meld {
+                        nost = set_pts_cap(nost, new_pts_cap);
+                    }
+
+                    let replace = match next_outer.get(&nost) {
+                        None => true,
+                        Some(&cur) => new_sc.better_than(cur, objective),
+                    };
+                    if replace {
+                        next_outer.insert(nost, new_sc);
+                        if want_bp {
+                            step_close_bp.insert(
+                                nost,
+                                (
+                                    new_sc,
+                                    GroupCloseDecision {
+                                        prev_inner: ist,
+                                        jg1,
+                                        jg2,
+                                    },
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if want_bp {
+            close_bp.push(step_close_bp);
+        }
+        outer = next_outer;
+        if outer.is_empty() {
+            return None;
+        }
+    }
+
+    let mut best_final: Option<(u32, Score)> = None;
+    for (&ost, &sc) in &outer {
+        if (ost & 0x00FF_FFFF) != 0 {
+            continue;
+        }
+        if get_j_used(ost) < table_jokers {
+            continue;
+        }
+        if initial_meld && get_pts_cap(ost) < 30 {
+            continue;
+        }
+        let take = match best_final {
+            None => true,
+            Some((_, best_sc)) => sc.better_than(best_sc, objective),
+        };
+        if take {
+            best_final = Some((ost, sc));
+        }
+    }
+
+    let (final_state, best_score) = best_final?;
+
+    let Some(available_jokers) = reconstruct_jokers else {
+        return Some(DpSolution {
+            score: best_score,
+            sets: Vec::new(),
+            played_real: [[0; 4]; 13],
+            jokers_played: best_score.jokers_played,
+        });
+    };
+
+    // Reconstruct decisions backwards from n = 12 down to n = 0
+    let mut decisions_c: [[Option<ColorDecision>; 4]; 13] = [[None; 4]; 13];
+    let mut decisions_g: [Option<GroupCloseDecision>; 13] = [None; 13];
+
+    let mut cur_outer = final_state;
+    for n in (0..13).rev() {
+        let (_, gdec) = close_bp[n][&cur_outer];
+        decisions_g[n] = Some(gdec);
+        let mut cur_inner = gdec.prev_inner;
+        for c in (0..4).rev() {
+            let (_, cdec) = color_bp[n][c][&cur_inner];
+            decisions_c[n][c] = Some(cdec);
+            cur_inner = cdec.prev_state;
+        }
+        let (prev_outer, _, _) = unpack_inner(cur_inner);
+        cur_outer = prev_outer;
+    }
+
+    // Build concrete TileSets forward from n = 0..13
+    let mut joker_pool: Vec<JokerColor> = available_jokers.to_vec();
+    let mut next_joker = || {
+        Tile::Joker {
+            color: joker_pool.pop().unwrap_or(JokerColor::Black),
+        }
+    };
+
+    let mut sets: Vec<TileSet> = Vec::new();
+    let mut played_real = [[0u8; 4]; 13];
+
+    // Active runs per color: each run is (start_value, tiles)
+    let mut open1: [Vec<(u8, Vec<Tile>)>; 4] = Default::default();
+    let mut open2: [Vec<(u8, Vec<Tile>)>; 4] = Default::default();
+    let mut open3: [Vec<(u8, Vec<Tile>)>; 4] = Default::default();
+
+    for n in 0..13 {
+        let val = (n + 1) as u8;
+        let gdec = decisions_g[n].unwrap();
+
+        let mut g1_tiles: Vec<Tile> = Vec::new();
+        let mut g2_tiles: Vec<Tile> = Vec::new();
+
+        for c in 0..4 {
+            let color = Color::ALL[c];
+            let cdec = decisions_c[n][c].unwrap();
+            played_real[n][c] = cdec.played_real;
+
+            let mut to_groups = 0u8;
+            if cdec.in_g1 {
+                g1_tiles.push(Tile::Number { color, value: val });
+                to_groups += 1;
+            }
+            if cdec.in_g2 {
+                g2_tiles.push(Tile::Number { color, value: val });
+                to_groups += 1;
+            }
+
+            let real_for_run = eff_table.counts[n][c] + cdec.played_real - to_groups;
+            let mut supply: Vec<Tile> = Vec::with_capacity((real_for_run + cdec.j_run) as usize);
+            for _ in 0..real_for_run {
+                supply.push(Tile::Number { color, value: val });
+            }
+            for _ in 0..cdec.j_run {
+                supply.push(next_joker());
+            }
+
+            let mut next_open2: Vec<(u8, Vec<Tile>)> = Vec::new();
+            let mut next_open3: Vec<(u8, Vec<Tile>)> = Vec::new();
+            let mut next_open1: Vec<(u8, Vec<Tile>)> = Vec::new();
+
+            // 1. Extend all length-1 runs -> length-2
+            for (st, mut tiles) in open1[c].drain(..) {
+                tiles.push(supply.pop().expect("supply must cover open1"));
+                next_open2.push((st, tiles));
+            }
+            // 2. Extend all length-2 runs -> length-3
+            for (st, mut tiles) in open2[c].drain(..) {
+                tiles.push(supply.pop().expect("supply must cover open2"));
+                next_open3.push((st, tiles));
+            }
+            // 3. Extend `ext3` length>=3 runs; close the rest
+            let mut old3: Vec<(u8, Vec<Tile>)> = std::mem::take(&mut open3[c]);
+            for _ in 0..cdec.ext3 {
+                let (st, mut tiles) = old3.pop().expect("open3 must cover ext3");
+                tiles.push(supply.pop().expect("supply must cover ext3"));
+                next_open3.push((st, tiles));
+            }
+            for (st, tiles) in old3 {
+                sets.push(TileSet::Run {
+                    color,
+                    start: st,
+                    tiles,
+                });
+            }
+            // 4. Start `start` new runs of length 1
+            for _ in 0..cdec.start {
+                let tile = supply.pop().expect("supply must cover start");
+                next_open1.push((val, vec![tile]));
+            }
+            debug_assert!(supply.is_empty(), "all run supply tiles must be consumed");
+
+            open1[c] = next_open1;
+            open2[c] = next_open2;
+            open3[c] = next_open3;
+        }
+
+        // Finish groups at number n
+        for _ in 0..gdec.jg1 {
+            g1_tiles.push(next_joker());
+        }
+        if !g1_tiles.is_empty() {
+            sets.push(TileSet::Group {
+                value: val,
+                tiles: g1_tiles,
+            });
+        }
+        for _ in 0..gdec.jg2 {
+            g2_tiles.push(next_joker());
+        }
+        if !g2_tiles.is_empty() {
+            sets.push(TileSet::Group {
+                value: val,
+                tiles: g2_tiles,
+            });
+        }
+    }
+
+    // Close all remaining length>=3 runs after number 13
+    for c in 0..4 {
+        let color = Color::ALL[c];
+        debug_assert!(open1[c].is_empty() && open2[c].is_empty());
+        for (st, tiles) in open3[c].drain(..) {
+            sets.push(TileSet::Run {
+                color,
+                start: st,
+                tiles,
+            });
+        }
+    }
+
+    Some(DpSolution {
+        score: best_score,
+        sets,
+        played_real,
+        jokers_played: best_score.jokers_played,
+    })
+}

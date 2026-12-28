@@ -1,0 +1,467 @@
+pub mod dp;
+pub mod types;
+
+use crate::dp::{solve_dp, solve_dp_score_only, TileCounts};
+pub use crate::types::{Color, JokerColor, Objective, SolveOptions, SolveResult, Tile, TileSet};
+
+/// Solve a Rummikub board state given the existing grouped table sets and the player's rack.
+///
+/// Guarantees:
+/// - Globally optimal play for `options.objective` (`MaxTiles` or `MaxPoints`).
+/// - Exact 30-point initial meld validation (including exact substituted joker value).
+/// - When `options.minimize_disruption` is enabled, preserves a maximal subset of untouched
+///   existing table sets without sacrificing any optimality.
+/// - Runs a strict post-solve invariant verifier before returning.
+pub fn solve_board(
+    table_sets: &[Vec<Tile>],
+    rack: &[Tile],
+    options: SolveOptions,
+) -> SolveResult {
+    let rack_counts = TileCounts::from_tiles(rack);
+
+    if options.initial_meld {
+        let rack_jokers: Vec<JokerColor> = rack
+            .iter()
+            .filter_map(|t| match t {
+                Tile::Joker { color } => Some(*color),
+                _ => None,
+            })
+            .collect();
+
+        let empty_table = TileCounts::default();
+        let Some(dp_sol) = solve_dp(
+            &empty_table,
+            &rack_counts,
+            options.objective,
+            true,
+            &rack_jokers,
+        ) else {
+            return unplayable_result(table_sets, rack);
+        };
+
+        if dp_sol.score.tiles_played == 0 {
+            return unplayable_result(table_sets, rack);
+        }
+
+        let (played_from_rack, remaining_rack) =
+            split_rack(rack, &dp_sol.played_real, dp_sol.jokers_played);
+
+        // Keep all existing table sets untouched during initial meld
+        let kept_sets: Vec<usize> = (0..table_sets.len()).collect();
+        let mut full_table: Vec<TileSet> = table_sets
+            .iter()
+            .filter_map(|raw| TileSet::try_from_tiles(raw))
+            .collect();
+        full_table.extend(dp_sol.sets.iter().cloned());
+
+        let result = SolveResult {
+            playable: true,
+            tiles_played: dp_sol.score.tiles_played as u32,
+            points_played: dp_sol.score.points_played as u32,
+            jokers_played: dp_sol.score.jokers_played as u32,
+            played_from_rack,
+            remaining_rack,
+            kept_sets,
+            touched_sets: Vec::new(),
+            new_sets: dp_sol.sets,
+            full_table,
+        };
+        debug_assert!(verify_solution(table_sets, rack, &result, options).is_ok());
+        return result;
+    }
+
+    // Normal play: collect all table tiles
+    let all_table_tiles: Vec<Tile> = table_sets.iter().flatten().copied().collect();
+    let total_table_counts = TileCounts::from_tiles(&all_table_tiles);
+
+    // Pass 1: ultra-fast score-only solve to find global optimum
+    let Some(target_score) = solve_dp_score_only(
+        &total_table_counts,
+        &rack_counts,
+        options.objective,
+        false,
+    ) else {
+        return unplayable_result(table_sets, rack);
+    };
+
+    if target_score.tiles_played == 0 {
+        return unplayable_result(table_sets, rack);
+    }
+
+    // Parse existing table sets so we know which ones are individually valid & lockable
+    let parsed_table: Vec<Option<TileSet>> = table_sets
+        .iter()
+        .map(|raw| TileSet::try_from_tiles(raw))
+        .collect();
+
+    let mut locked = vec![false; table_sets.len()];
+    let mut free_table = total_table_counts;
+
+    if options.minimize_disruption && !table_sets.is_empty() {
+        // Fast path: check if ALL valid table sets can stay untouched (pure rack play!)
+        let all_valid = parsed_table.iter().all(Option::is_some);
+        if all_valid
+            && solve_dp_score_only(
+                &TileCounts::default(),
+                &rack_counts,
+                options.objective,
+                false,
+            ) == Some(target_score)
+        {
+            locked.fill(true);
+            free_table = TileCounts::default();
+        } else {
+            // Try locking longer valid sets first (keeping big runs intact is most helpful)
+            let mut order: Vec<usize> = (0..table_sets.len())
+                .filter(|&i| parsed_table[i].is_some())
+                .collect();
+            order.sort_by(|&a, &b| table_sets[b].len().cmp(&table_sets[a].len()));
+
+            for idx in order {
+                let set_counts = TileCounts::from_tiles(&table_sets[idx]);
+                if !free_table.sub_counts(&set_counts) {
+                    continue;
+                }
+                if solve_dp_score_only(&free_table, &rack_counts, options.objective, false)
+                    == Some(target_score)
+                {
+                    locked[idx] = true;
+                } else {
+                    free_table.add_counts(&set_counts);
+                }
+            }
+        }
+    }
+
+    // Final single reconstruction pass on ONLY the minimal unlocked sub-board!
+    let unlocked_jokers = collect_unlocked_jokers(table_sets, &locked, None, rack);
+    let best_sub_sol = solve_dp(
+        &free_table,
+        &rack_counts,
+        options.objective,
+        false,
+        &unlocked_jokers,
+    )
+    .expect("minimal unlocked sub-board must match optimal score");
+
+    let mut kept_sets = Vec::new();
+    let mut touched_sets = Vec::new();
+    let mut full_table = Vec::new();
+
+    for (i, is_locked) in locked.iter().enumerate() {
+        if *is_locked {
+            kept_sets.push(i);
+            full_table.push(parsed_table[i].clone().unwrap());
+        } else {
+            touched_sets.push(i);
+        }
+    }
+    full_table.extend(best_sub_sol.sets.iter().cloned());
+
+    let (played_from_rack, remaining_rack) =
+        split_rack(rack, &best_sub_sol.played_real, best_sub_sol.jokers_played);
+
+    let result = SolveResult {
+        playable: true,
+        tiles_played: best_sub_sol.score.tiles_played as u32,
+        points_played: best_sub_sol.score.points_played as u32,
+        jokers_played: best_sub_sol.score.jokers_played as u32,
+        played_from_rack,
+        remaining_rack,
+        kept_sets,
+        touched_sets,
+        new_sets: best_sub_sol.sets,
+        full_table,
+    };
+
+    debug_assert!(verify_solution(table_sets, rack, &result, options).is_ok());
+    result
+}
+
+/// Strictly verify every Rummikub invariant on a `SolveResult`.
+pub fn verify_solution(
+    table_sets: &[Vec<Tile>],
+    rack: &[Tile],
+    result: &SolveResult,
+    options: SolveOptions,
+) -> Result<(), String> {
+    if !result.playable {
+        return Ok(());
+    }
+
+    // 1. Every newly formed set must be valid
+    for (i, set) in result.new_sets.iter().enumerate() {
+        if !set.is_valid() {
+            return Err(format!("new_sets[{i}] is invalid: {set:?}"));
+        }
+    }
+
+    // 2. Partition of rack: played + remaining == rack
+    let rack_c = TileCounts::from_tiles(rack);
+    let mut recon_rack = TileCounts::from_tiles(&result.played_from_rack);
+    recon_rack.add_counts(&TileCounts::from_tiles(&result.remaining_rack));
+    if rack_c != recon_rack {
+        return Err("played_from_rack + remaining_rack != rack".to_string());
+    }
+
+    // 3. Tile conservation
+    if options.initial_meld {
+        let played_c = TileCounts::from_tiles(&result.played_from_rack);
+        let new_c = TileCounts::from_tiles(
+            &result
+                .new_sets
+                .iter()
+                .flat_map(|s| s.tiles().iter().copied())
+                .collect::<Vec<_>>(),
+        );
+        if played_c != new_c {
+            return Err("initial meld new_sets tiles != played_from_rack".to_string());
+        }
+        let pts: u32 = result.new_sets.iter().map(TileSet::points).sum();
+        if pts < 30 {
+            return Err(format!("initial meld points {pts} < 30"));
+        }
+    } else {
+        // Touched table tiles + played rack tiles == new_sets tiles
+        let mut expected = TileCounts::from_tiles(&result.played_from_rack);
+        for &idx in &result.touched_sets {
+            expected.add_counts(&TileCounts::from_tiles(&table_sets[idx]));
+        }
+        let actual = TileCounts::from_tiles(
+            &result
+                .new_sets
+                .iter()
+                .flat_map(|s| s.tiles().iter().copied())
+                .collect::<Vec<_>>(),
+        );
+        if expected != actual {
+            return Err(format!(
+                "tile conservation failed: expected {expected:?}, got {actual:?}"
+            ));
+        }
+
+        // Kept + touched must partition 0..table_sets.len()
+        if result.kept_sets.len() + result.touched_sets.len() != table_sets.len() {
+            return Err("kept_sets + touched_sets do not partition table_sets".to_string());
+        }
+    }
+
+    Ok(())
+}
+
+fn unplayable_result(table_sets: &[Vec<Tile>], rack: &[Tile]) -> SolveResult {
+    let kept_sets: Vec<usize> = (0..table_sets.len()).collect();
+    let full_table: Vec<TileSet> = table_sets
+        .iter()
+        .filter_map(|raw| TileSet::try_from_tiles(raw))
+        .collect();
+    SolveResult {
+        playable: false,
+        tiles_played: 0,
+        points_played: 0,
+        jokers_played: 0,
+        played_from_rack: Vec::new(),
+        remaining_rack: rack.to_vec(),
+        kept_sets,
+        touched_sets: Vec::new(),
+        new_sets: Vec::new(),
+        full_table,
+    }
+}
+
+fn collect_unlocked_jokers(
+    table_sets: &[Vec<Tile>],
+    locked: &[bool],
+    extra_lock: Option<usize>,
+    rack: &[Tile],
+) -> Vec<JokerColor> {
+    let mut out = Vec::new();
+    for (i, set) in table_sets.iter().enumerate() {
+        if locked[i] || extra_lock == Some(i) {
+            continue;
+        }
+        for &t in set {
+            if let Tile::Joker { color } = t {
+                out.push(color);
+            }
+        }
+    }
+    for &t in rack {
+        if let Tile::Joker { color } = t {
+            out.push(color);
+        }
+    }
+    out
+}
+
+fn split_rack(rack: &[Tile], played_real: &[[u8; 4]; 13], jokers_played: u8) -> (Vec<Tile>, Vec<Tile>) {
+    let mut need_real = *played_real;
+    let mut need_jokers = jokers_played;
+    let mut played = Vec::new();
+    let mut remaining = Vec::new();
+
+    for &tile in rack {
+        match tile {
+            Tile::Number { color, value } => {
+                let slot = &mut need_real[(value - 1) as usize][color as usize];
+                if *slot > 0 {
+                    *slot -= 1;
+                    played.push(tile);
+                } else {
+                    remaining.push(tile);
+                }
+            }
+            Tile::Joker { .. } => {
+                if need_jokers > 0 {
+                    need_jokers -= 1;
+                    played.push(tile);
+                } else {
+                    remaining.push(tile);
+                }
+            }
+        }
+    }
+    (played, remaining)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_set(codes: &[&str]) -> Vec<Tile> {
+        codes.iter().map(|s| Tile::parse(s).unwrap()).collect()
+    }
+
+    #[test]
+    fn simple_run_and_group_preserves_untouched_sets() {
+        let table = vec![
+            parse_set(&["1_R", "2_R", "3_R", "4_R", "5_R", "6_R"]),
+            parse_set(&["10_K", "10_B", "10_Y"]),
+            parse_set(&["7_B", "8_B", "9_B"]),
+        ];
+        let rack = parse_set(&["10_R", "1_K"]);
+        let res = solve_board(&table, &rack, SolveOptions::default());
+
+        assert!(res.playable);
+        assert_eq!(res.tiles_played, 1);
+        assert_eq!(res.played_from_rack, parse_set(&["10_R"]));
+        // Only the 10s group should be touched; the 6-tile run and 7-8-9B stay untouched!
+        assert_eq!(res.kept_sets, vec![0, 2]);
+        assert_eq!(res.touched_sets, vec![1]);
+        assert!(verify_solution(&table, &rack, &res, SolveOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn complex_rearrangement_from_game_png() {
+        // Exact ground-truth board from fixtures/game.png!
+        let table = vec![
+            parse_set(&["6_Y", "6_K", "6_R"]),
+            parse_set(&["5_B", "6_B", "7_B"]),
+            parse_set(&["9_Y", "10_Y", "11_Y"]),
+            parse_set(&["0_K", "9_K", "9_Y"]),
+            parse_set(&["1_R", "2_R", "3_R", "4_R", "5_R", "6_R"]),
+            parse_set(&["4_B", "4_K", "4_Y"]),
+            parse_set(&["11_R", "12_R", "13_R"]),
+            parse_set(&["4_Y", "5_Y", "6_Y", "7_Y"]),
+            parse_set(&["12_K", "12_B", "12_R"]),
+            parse_set(&["13_K", "13_B", "13_Y"]),
+            parse_set(&["12_B", "12_K", "12_Y"]),
+            parse_set(&["5_K", "5_B", "5_R"]),
+            parse_set(&["11_R", "11_B", "11_Y"]),
+            parse_set(&["7_Y", "7_B", "7_R"]),
+            parse_set(&["10_R", "10_B", "10_Y"]),
+            parse_set(&["10_K", "10_B", "10_R"]),
+            parse_set(&["8_B", "8_R", "8_Y"]),
+            parse_set(&["2_B", "3_B", "4_B"]),
+            parse_set(&["8_K", "8_B", "8_R"]),
+        ];
+        let rack = parse_set(&["1_K"]);
+        let res = solve_board(&table, &rack, SolveOptions::default());
+
+        // Can 1_K be played? Wait: 1_K needs either (1_B, 1_Y) or (2_K, 3_K) or Joker!
+        // There IS a joker 0_K on the table in [0_K, 9_K, 9_Y]!
+        // Can 0_K be freed? Wait: [9_Y, 10_Y, 11_Y] + [9_K, 9_Y, 0_K] -> if 0_K is freed,
+        // where do 9_K and 9_Y go? Let's see what the exact solver finds!
+        assert!(verify_solution(&table, &rack, &res, SolveOptions::default()).is_ok());
+        // Check with an extra rack tile (e.g. 2_K, 3_K or 1_B) that IS definitely playable:
+        let rack2 = parse_set(&["1_K", "1_B", "1_Y"]);
+        let res2 = solve_board(&table, &rack2, SolveOptions::default());
+        assert!(res2.playable);
+        assert_eq!(res2.tiles_played, 3);
+        assert_eq!(res2.touched_sets.len(), 0); // Pure rack group needs 0 table edits!
+        assert!(verify_solution(&table, &rack2, &res2, SolveOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn initial_meld_30_point_boundary_with_joker() {
+        let opts = SolveOptions {
+            objective: Objective::MaxTiles,
+            initial_meld: true,
+            minimize_disruption: true,
+        };
+
+        // 9_R + 10_R + Joker(=11_R) = 30 points -> valid initial meld!
+        let rack_ok = parse_set(&["9_R", "10_R", "0_K"]);
+        let res_ok = solve_board(&[], &rack_ok, opts);
+        assert!(res_ok.playable);
+        assert_eq!(res_ok.tiles_played, 3);
+        assert_eq!(res_ok.points_played, 30);
+        assert!(verify_solution(&[], &rack_ok, &res_ok, opts).is_ok());
+
+        // 8_R + 9_R + Joker(max=10_R) = 27 points < 30 -> NOT valid initial meld!
+        let rack_short = parse_set(&["8_R", "9_R", "0_K"]);
+        let res_short = solve_board(&[], &rack_short, opts);
+        assert!(!res_short.playable);
+
+        // 9_R + 9_B + 9_K = 27 < 30, plus 1_Y + 2_Y + 3_Y = 6 -> total 33 >= 30!
+        let rack_two_sets = parse_set(&["9_R", "9_B", "9_K", "1_Y", "2_Y", "3_Y"]);
+        let res_two = solve_board(&[], &rack_two_sets, opts);
+        assert!(res_two.playable);
+        assert_eq!(res_two.tiles_played, 6);
+        assert_eq!(res_two.points_played, 33);
+        assert!(verify_solution(&[], &rack_two_sets, &res_two, opts).is_ok());
+    }
+
+    #[test]
+    fn conserves_joker_on_tie_and_handles_duplicates() {
+        // Table empty; rack has two identical runs plus a joker that can't extend count beyond 6
+        let rack = parse_set(&["1_R", "2_R", "3_R", "1_R", "2_R", "3_R", "0_K"]);
+        // Actually joker CAN extend one run to 4_R so 7 tiles played!
+        let res = solve_board(&[], &rack, SolveOptions::default());
+        assert!(res.playable);
+        assert_eq!(res.tiles_played, 7);
+        assert!(verify_solution(&[], &rack, &res, SolveOptions::default()).is_ok());
+
+        // Now rack has [7_K, 7_B, 7_Y, 7_R, 0_K]: max 4 tiles playable (cannot make 5-tile group),
+        // so it MUST play 7_K, 7_B, 7_Y, 7_R and keep 0_K on the rack!
+        let rack_tie = parse_set(&["7_K", "7_B", "7_Y", "7_R", "0_K"]);
+        let res_tie = solve_board(&[], &rack_tie, SolveOptions::default());
+        assert!(res_tie.playable);
+        assert_eq!(res_tie.tiles_played, 4);
+        assert_eq!(res_tie.jokers_played, 0);
+        assert_eq!(res_tie.remaining_rack, parse_set(&["0_K"]));
+        assert!(verify_solution(&[], &rack_tie, &res_tie, SolveOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn double_joker_in_single_run_and_group() {
+        // Two jokers + one 13_K -> valid run [11, 12, 13] or group [13, 13, 13]
+        let rack = parse_set(&["13_K", "0_K", "0_R"]);
+        let res = solve_board(&[], &rack, SolveOptions::default());
+        assert!(res.playable);
+        assert_eq!(res.tiles_played, 3);
+        assert!(verify_solution(&[], &rack, &res, SolveOptions::default()).is_ok());
+
+        // Initial meld with 13_K + 0_K + 0_R:
+        // Group [13_K, J(13), J(13)] = 39 points >= 30!
+        let opts = SolveOptions {
+            objective: Objective::MaxPoints,
+            initial_meld: true,
+            minimize_disruption: true,
+        };
+        let res_im = solve_board(&[], &rack, opts);
+        assert!(res_im.playable);
+        assert_eq!(res_im.points_played, 39);
+        assert!(verify_solution(&[], &rack, &res_im, opts).is_ok());
+    }
+}

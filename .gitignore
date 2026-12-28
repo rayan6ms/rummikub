@@ -1,0 +1,14 @@
+# Rust
+/target/
+
+# Extension / Bun / Node
+node_modules/
+extension/dist/
+extension/src/wasm-pkg/
+
+# Python / OS / Scratch
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+debug_*.png

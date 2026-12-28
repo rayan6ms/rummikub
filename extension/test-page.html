@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Rummikub Solver v2 — Local Harness</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #061326;
+        font-family: ui-sans-serif, system-ui, sans-serif;
+      }
+      #unity-canvas {
+        display: block;
+        max-width: 92vw;
+        max-height: 92vh;
+        border-radius: 10px;
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="unity-canvas" width="1125" height="633"></canvas>
+    <script>
+      window.__RUMMIKUB_MANUAL_MOUNT__ = true;
+    </script>
+    <script src="./dist/content.js"></script>
+    <script>
+      const canvas = document.getElementById("unity-canvas");
+      const ctx = canvas.getContext("2d");
+      const img = new Image();
+      img.onload = async () => {
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        ctx.drawImage(img, 0, 0);
+        const app = window.mountRummikubAssistant({
+          wasmUrl: "./dist/wasm/rummikub_wasm_bg.wasm",
+        });
+        await app.solve();
+      };
+      img.src = "../fixtures/game.png";
+    </script>
+  </body>
+</html>

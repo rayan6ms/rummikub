@@ -1,0 +1,354 @@
+use crate::templates::{GLYPH_TEMPLATES, TEMPLATE_LEN, TEMPLATE_SIZE};
+use rummikub_solver::{Color, JokerColor, Tile};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Classification {
+    pub tile: Tile,
+    pub confidence: f32,
+    pub margin: f32,
+}
+
+/// Extract a zero-mean, L2-normalized 24x24 glyph vector from an RGBA tile patch.
+///
+/// The exact same function is used both to generate the embedded templates from
+/// `fixtures/tiles/` and at runtime during live detection, guaranteeing identical
+/// preprocessing.
+pub fn extract_glyph_vector(
+    rgba: &[u8],
+    img_w: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Option<([f32; TEMPLATE_LEN], Color)> {
+    if w < 8 || h < 12 {
+        return None;
+    }
+
+    // Upper glyph crop (excludes outer bevel and bottom "Rummikub" embossed text)
+    let cx0 = x + ((w as f32) * 0.05).floor() as u32;
+    let cx1 = (x + ((w as f32) * 0.95).ceil() as u32).max(cx0 + 1);
+    let cy0 = y + ((h as f32) * 0.04).floor() as u32;
+    let cy1 = (y + ((h as f32) * 0.65).ceil() as u32).max(cy0 + 1);
+    let cw = (cx1 - cx0) as usize;
+    let ch = (cy1 - cy0) as usize;
+    let n_px = cw * ch;
+    if n_px == 0 {
+        return None;
+    }
+
+    let mut rs = Vec::with_capacity(n_px);
+    let mut gs = Vec::with_capacity(n_px);
+    let mut bs = Vec::with_capacity(n_px);
+    let mut rgb_buf = Vec::with_capacity(n_px);
+
+    for py in cy0..cy1 {
+        let row_off = (py as usize) * (img_w as usize) * 4;
+        for px in cx0..cx1 {
+            let off = row_off + (px as usize) * 4;
+            let r = rgba[off] as f32;
+            let g = rgba[off + 1] as f32;
+            let b = rgba[off + 2] as f32;
+            rs.push(r);
+            gs.push(g);
+            bs.push(b);
+            rgb_buf.push((r, g, b));
+        }
+    }
+
+    // Estimate cream tile background from the 85th percentile of each channel
+    let bg_r = percentile_f32(&mut rs, 0.85);
+    let bg_g = percentile_f32(&mut gs, 0.85);
+    let bg_b = percentile_f32(&mut bs, 0.85);
+
+    let mut diffs = Vec::with_capacity(n_px);
+    for &(r, g, b) in &rgb_buf {
+        let dr = r - bg_r;
+        let dg = g - bg_g;
+        let db = b - bg_b;
+        diffs.push((dr * dr + dg * dg + db * db).sqrt());
+    }
+
+    let mut diffs_sorted = diffs.clone();
+    let peak = percentile_f32(&mut diffs_sorted, 0.99);
+    if peak < 35.0 {
+        // Blank tile / non-tile patch
+        return None;
+    }
+    // High-contrast ink threshold (0.56 * peak) avoids anti-aliased bridging across narrow
+    // glyph gaps (especially 6 vs 8 and 9 vs 8) while keeping full strokes crisp.
+    let thresh = (peak * 0.56).max(52.0);
+
+    // Build binary ink mask and clear any thin border-touching seam strips
+    let mut ink_mask = vec![0u8; n_px];
+    for i in 0..n_px {
+        if diffs[i] > thresh {
+            ink_mask[i] = 1;
+        }
+    }
+    clear_border_seams(&mut ink_mask, cw, ch);
+
+    let mut min_x = cw;
+    let mut max_x = 0usize;
+    let mut min_y = ch;
+    let mut max_y = 0usize;
+    let mut ink_pixels: Vec<(f32, f32, f32, f32)> = Vec::new(); // (diff, r, g, b)
+
+    for iy in 0..ch {
+        for ix in 0..cw {
+            let idx = iy * cw + ix;
+            if ink_mask[idx] != 0 {
+                if ix < min_x {
+                    min_x = ix;
+                }
+                if ix > max_x {
+                    max_x = ix;
+                }
+                if iy < min_y {
+                    min_y = iy;
+                }
+                if iy > max_y {
+                    max_y = iy;
+                }
+                let (r, g, b) = rgb_buf[idx];
+                ink_pixels.push((diffs[idx], r, g, b));
+            }
+        }
+    }
+
+    if ink_pixels.len() < 4 || min_x > max_x || min_y > max_y {
+        return None;
+    }
+
+    let color = classify_ink_color(&mut ink_pixels);
+
+    let sub_w = max_x - min_x + 1;
+    let sub_h = max_y - min_y + 1;
+    let side = sub_w.max(sub_h);
+    let pad_x = (side - sub_w) / 2;
+    let pad_y = (side - sub_h) / 2;
+
+    // Clean binary-like foreground ramp keeps gaps crisp 0.0 and strokes 1.0
+    let low = thresh * 0.90;
+    let inv_span = 1.0 / (peak - low).max(1.0);
+
+    let mut square = vec![0.0f32; side * side];
+    for sy in 0..sub_h {
+        for sx in 0..sub_w {
+            let idx = (min_y + sy) * cw + (min_x + sx);
+            let v = if ink_mask[idx] != 0 {
+                ((diffs[idx] - low) * inv_span).clamp(0.45, 1.0)
+            } else {
+                0.0
+            };
+            square[(pad_y + sy) * side + (pad_x + sx)] = v;
+        }
+    }
+
+    // Bilinear resize `square (side x side)` -> `TEMPLATE_SIZE x TEMPLATE_SIZE`
+    let mut vec = [0.0f32; TEMPLATE_LEN];
+    let scale = (side as f32) / (TEMPLATE_SIZE as f32);
+    let mut sum = 0.0f32;
+    for ty in 0..TEMPLATE_SIZE {
+        let fy = ((ty as f32 + 0.5) * scale - 0.5).clamp(0.0, (side - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(side - 1);
+        let wy = fy - (y0 as f32);
+
+        for tx in 0..TEMPLATE_SIZE {
+            let fx = ((tx as f32 + 0.5) * scale - 0.5).clamp(0.0, (side - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(side - 1);
+            let wx = fx - (x0 as f32);
+
+            let v00 = square[y0 * side + x0];
+            let v10 = square[y0 * side + x1];
+            let v01 = square[y1 * side + x0];
+            let v11 = square[y1 * side + x1];
+            let top = v00 + (v10 - v00) * wx;
+            let bot = v01 + (v11 - v01) * wx;
+            let val = top + (bot - top) * wy;
+            vec[ty * TEMPLATE_SIZE + tx] = val;
+            sum += val;
+        }
+    }
+
+    let mean = sum / (TEMPLATE_LEN as f32);
+    let mut norm_sq = 0.0f32;
+    for v in &mut vec {
+        *v -= mean;
+        norm_sq += *v * *v;
+    }
+    let inv_norm = 1.0 / (norm_sq.sqrt() + 1e-6);
+    for v in &mut vec {
+        *v *= inv_norm;
+    }
+
+    Some((vec, color))
+}
+
+/// Classify a tile patch using normalized cross-correlation against the 14 embedded glyph templates.
+pub fn classify_tile(
+    rgba: &[u8],
+    img_w: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Option<Classification> {
+    let (vec, color) = extract_glyph_vector(rgba, img_w, x, y, w, h)?;
+
+    let mut best_num = 0usize;
+    let mut best_score = f32::NEG_INFINITY;
+    let mut second_score = f32::NEG_INFINITY;
+
+    for (num, tmpl) in GLYPH_TEMPLATES.iter().enumerate() {
+        let mut dot = 0.0f32;
+        for i in 0..TEMPLATE_LEN {
+            dot += vec[i] * tmpl[i];
+        }
+        if dot > best_score {
+            second_score = best_score;
+            best_score = dot;
+            best_num = num;
+        } else if dot > second_score {
+            second_score = dot;
+        }
+    }
+
+    let tile = if best_num == 0 {
+        let jc = match color {
+            Color::Red | Color::Yellow => JokerColor::Red,
+            Color::Black | Color::Blue => JokerColor::Black,
+        };
+        Tile::Joker { color: jc }
+    } else {
+        Tile::Number {
+            color,
+            value: best_num as u8,
+        }
+    };
+
+    Some(Classification {
+        tile,
+        confidence: best_score,
+        margin: best_score - second_score,
+    })
+}
+
+/// Remove any thin border-hugging seam component (e.g. a 1-4px strip of blue felt
+/// or tile-bevel shadow along an outer edge) while preserving wide centered glyphs
+/// like the Joker's circular outline.
+fn clear_border_seams(mask: &mut [u8], cw: usize, ch: usize) {
+    let mut visited = vec![0u8; cw * ch];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut comp: Vec<usize> = Vec::new();
+
+    for y in 0..ch {
+        for x in 0..cw {
+            let on_border = x == 0 || x + 1 == cw || y == 0 || y + 1 == ch;
+            let idx = y * cw + x;
+            if !on_border || mask[idx] == 0 || visited[idx] != 0 {
+                continue;
+            }
+            visited[idx] = 1;
+            stack.clear();
+            comp.clear();
+            stack.push((x, y));
+
+            let mut bx0 = x;
+            let mut bx1 = x;
+            let mut by0 = y;
+            let mut by1 = y;
+
+            while let Some((cx, cy)) = stack.pop() {
+                comp.push(cy * cw + cx);
+                bx0 = bx0.min(cx);
+                bx1 = bx1.max(cx);
+                by0 = by0.min(cy);
+                by1 = by1.max(cy);
+
+                for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    if nx >= 0 && nx < cw as isize && ny >= 0 && ny < ch as isize {
+                        let ni = (ny as usize) * cw + (nx as usize);
+                        if mask[ni] != 0 && visited[ni] == 0 {
+                            visited[ni] = 1;
+                            stack.push((nx as usize, ny as usize));
+                        }
+                    }
+                }
+            }
+
+            let bw = bx1 - bx0 + 1;
+            let bh = by1 - by0 + 1;
+            // Thin vertical edge strip along left/right edge, or thin horizontal strip along top/bottom
+            let is_thin_lr = (bx0 == 0 || bx1 + 1 == cw) && bw <= (cw / 5).max(3);
+            let is_thin_tb = (by0 == 0 || by1 + 1 == ch) && bh <= (ch / 5).max(3);
+            if is_thin_lr || is_thin_tb {
+                for ci in &comp {
+                    mask[*ci] = 0;
+                }
+            }
+        }
+    }
+}
+
+fn classify_ink_color(ink_pixels: &mut [(f32, f32, f32, f32)]) -> Color {
+    // Keep top 60% strongest ink pixels to avoid anti-aliased edge blending
+    ink_pixels.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let keep = ((ink_pixels.len() * 6) / 10).max(1);
+    let slice = &ink_pixels[..keep];
+
+    let mut rs: Vec<f32> = slice.iter().map(|p| p.1).collect();
+    let mut gs: Vec<f32> = slice.iter().map(|p| p.2).collect();
+    let mut bs: Vec<f32> = slice.iter().map(|p| p.3).collect();
+
+    let mr = percentile_f32(&mut rs, 0.5);
+    let mg = percentile_f32(&mut gs, 0.5);
+    let mb = percentile_f32(&mut bs, 0.5);
+
+    let mx = mr.max(mg).max(mb);
+    let mn = mr.min(mg).min(mb);
+    let chroma = mx - mn;
+
+    if chroma < 45.0 && mx < 115.0 {
+        return Color::Black;
+    }
+    if mb > mr + 25.0 {
+        return Color::Blue;
+    }
+    if mr > mb + 35.0 {
+        if mg > 85.0 || (mg / mr.max(1.0)) > 0.38 {
+            return Color::Yellow;
+        }
+        return Color::Red;
+    }
+
+    // Nearest canonical Rummikub ink color fallback
+    let centroids = [
+        (Color::Black, (20.0f32, 20.0f32, 20.0f32)),
+        (Color::Blue, (10.0f32, 70.0f32, 230.0f32)),
+        (Color::Red, (205.0f32, 20.0f32, 20.0f32)),
+        (Color::Yellow, (235.0f32, 145.0f32, 25.0f32)),
+    ];
+    centroids
+        .into_iter()
+        .min_by(|(_, (r1, g1, b1)), (_, (r2, g2, b2))| {
+            let d1 = (mr - r1).powi(2) + (mg - g1).powi(2) + (mb - b1).powi(2);
+            let d2 = (mr - r2).powi(2) + (mg - g2).powi(2) + (mb - b2).powi(2);
+            d1.total_cmp(&d2)
+        })
+        .map(|(c, _)| c)
+        .unwrap_or(Color::Black)
+}
+
+fn percentile_f32(vals: &mut [f32], p: f32) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(f32::total_cmp);
+    let idx = (((vals.len() - 1) as f32) * p).round() as usize;
+    vals[idx.min(vals.len() - 1)]
+}

@@ -1,0 +1,12 @@
+[package]
+name = "rummikub-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rummikub-solver = { path = "../solver" }
+rummikub-vision = { path = "../vision" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde.workspace = true
+serde_json.workspace = true

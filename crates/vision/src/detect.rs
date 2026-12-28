@@ -1,0 +1,436 @@
+use crate::classify::classify_tile;
+use rummikub_solver::Tile;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BBox {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl BBox {
+    pub fn cx(&self) -> f32 {
+        self.x as f32 + self.w as f32 * 0.5
+    }
+
+    pub fn cy(&self) -> f32 {
+        self.y as f32 + self.h as f32 * 0.5
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedTile {
+    pub tile: Tile,
+    pub bbox: BBox,
+    pub confidence: f32,
+    pub margin: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedSet {
+    pub tiles: Vec<DetectedTile>,
+    pub bbox: BBox,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardDetection {
+    pub width: u32,
+    pub height: u32,
+    pub rack_top_y: u32,
+    pub table_sets: Vec<DetectedSet>,
+    pub rack_tiles: Vec<DetectedTile>,
+}
+
+/// Detect all table sets and rack tiles directly from an RGBA frame buffer.
+pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 64 || h < 64 || rgba.len() < w * h * 4 {
+        return BoardDetection {
+            width,
+            height,
+            rack_top_y: height,
+            table_sets: Vec::new(),
+            rack_tiles: Vec::new(),
+        };
+    }
+
+    // 1. Dynamically detect the wooden rack band near the bottom of the canvas
+    let rack_top_y = detect_rack_top_y(rgba, w, h);
+
+    // 2. Build cream tile body mask inside the playable region (excluding extreme left/right HUD margins)
+    let x_min = (w as f32 * 0.10) as usize;
+    let x_max = (w as f32 * 0.89) as usize;
+    let y_min = (h as f32 * 0.02) as usize;
+    let y_max = (h as f32 * 0.985) as usize;
+
+    let mut mask = vec![0u8; w * h];
+    for y in y_min..y_max {
+        let row = y * w;
+        for x in x_min..x_max {
+            let off = (row + x) * 4;
+            let r = rgba[off];
+            let g = rgba[off + 1];
+            let b = rgba[off + 2];
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            // Cream/off-white tile body: bright and low-chroma
+            if mx >= 165 && mn >= 140 && (mx - mn) <= 48 {
+                mask[row + x] = 1;
+            }
+        }
+    }
+
+    // 3. Vertical column-run opening: erase thin horizontal highlights (like the wood rack groove!)
+    //    while keeping full-height tile bodies intact.
+    let min_vrun = ((h as f32) * 0.022).round().max(6.0) as usize;
+    for x in x_min..x_max {
+        let mut y = y_min;
+        while y < y_max {
+            if mask[y * w + x] == 0 {
+                y += 1;
+                continue;
+            }
+            let start = y;
+            while y < y_max && mask[y * w + x] != 0 {
+                y += 1;
+            }
+            if y - start < min_vrun {
+                for ky in start..y {
+                    mask[ky * w + x] = 0;
+                }
+            }
+        }
+    }
+
+    // 4. Connected components (4-connected flood fill) to find candidate tile blobs
+    let mut visited = vec![0u8; w * h];
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(1024);
+    let mut raw_boxes: Vec<(BBox, usize)> = Vec::new();
+
+    let min_tile_h = ((h as f32) * 0.055).max(20.0) as u32;
+    let max_tile_h = ((h as f32) * 0.24).max(80.0) as u32;
+    let min_tile_w = ((min_tile_h as f32) * 0.45) as u32;
+
+    for y in y_min..y_max {
+        for x in x_min..x_max {
+            let idx = y * w + x;
+            if mask[idx] == 0 || visited[idx] != 0 {
+                continue;
+            }
+            visited[idx] = 1;
+            stack.clear();
+            stack.push((x, y));
+
+            let mut bx0 = x;
+            let mut bx1 = x;
+            let mut by0 = y;
+            let mut by1 = y;
+            let mut area = 0usize;
+
+            while let Some((cx, cy)) = stack.pop() {
+                area += 1;
+                if cx < bx0 {
+                    bx0 = cx;
+                }
+                if cx > bx1 {
+                    bx1 = cx;
+                }
+                if cy < by0 {
+                    by0 = cy;
+                }
+                if cy > by1 {
+                    by1 = cy;
+                }
+
+                if cx > x_min {
+                    let ni = cy * w + (cx - 1);
+                    if mask[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        stack.push((cx - 1, cy));
+                    }
+                }
+                if cx + 1 < x_max {
+                    let ni = cy * w + (cx + 1);
+                    if mask[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        stack.push((cx + 1, cy));
+                    }
+                }
+                if cy > y_min {
+                    let ni = (cy - 1) * w + cx;
+                    if mask[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        stack.push((cx, cy - 1));
+                    }
+                }
+                if cy + 1 < y_max {
+                    let ni = (cy + 1) * w + cx;
+                    if mask[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        stack.push((cx, cy + 1));
+                    }
+                }
+            }
+
+            let bw = (bx1 - bx0 + 1) as u32;
+            let bh = (by1 - by0 + 1) as u32;
+            if bh < min_tile_h || bh > max_tile_h || bw < min_tile_w {
+                continue;
+            }
+            let fill = (area as f32) / ((bw as f32) * (bh as f32));
+            if fill < 0.35 {
+                continue;
+            }
+            raw_boxes.push((
+                BBox {
+                    x: bx0 as u32,
+                    y: by0 as u32,
+                    w: bw,
+                    h: bh,
+                },
+                area,
+            ));
+        }
+    }
+
+    // 5. Split horizontally merged multi-tile strips into individual tile boxes
+    let mut tile_boxes: Vec<BBox> = Vec::with_capacity(raw_boxes.len() + 16);
+    for (bbox, _) in raw_boxes {
+        let ratio = (bbox.w as f32) / (bbox.h as f32);
+        if ratio < 0.45 {
+            continue;
+        }
+        if ratio <= 0.98 {
+            tile_boxes.push(bbox);
+        } else {
+            // Multiple tiles touching horizontally (e.g. 2 or 3 tiles in a run)
+            let approx_tile_w = (bbox.h as f32) * 0.715;
+            let count = ((bbox.w as f32) / approx_tile_w).round().max(2.0) as u32;
+            let splits = find_strip_splits(rgba, width, bbox, count);
+            for i in 0..count as usize {
+                let sx0 = splits[i];
+                let sx1 = splits[i + 1];
+                if sx1 > sx0 + 8 {
+                    tile_boxes.push(BBox {
+                        x: sx0,
+                        y: bbox.y,
+                        w: sx1 - sx0,
+                        h: bbox.h,
+                    });
+                }
+            }
+        }
+    }
+
+    // 6. Classify each tile box and separate into Table vs. Rack
+    let mut table_tiles: Vec<DetectedTile> = Vec::new();
+    let mut rack_tiles: Vec<DetectedTile> = Vec::new();
+
+    for bbox in tile_boxes {
+        let Some(cls) = classify_tile(rgba, width, bbox.x, bbox.y, bbox.w, bbox.h) else {
+            continue;
+        };
+        // Reject low-confidence false positives (non-tile cream UI elements)
+        if cls.confidence < 0.62 {
+            continue;
+        }
+        let det = DetectedTile {
+            tile: cls.tile,
+            bbox,
+            confidence: cls.confidence,
+            margin: cls.margin,
+        };
+        if (bbox.y + bbox.h / 2) >= rack_top_y {
+            rack_tiles.push(det);
+        } else {
+            table_tiles.push(det);
+        }
+    }
+
+    // 7. Group table tiles into rows and horizontal sets; sort rack tiles by row & x
+    let table_sets = group_table_sets(table_tiles);
+    sort_tiles_reading_order(&mut rack_tiles);
+
+    BoardDetection {
+        width,
+        height,
+        rack_top_y,
+        table_sets,
+        rack_tiles,
+    }
+}
+
+/// Detect the Y coordinate where the wooden tile rack starts (bottom ~30% of canvas).
+fn detect_rack_top_y(rgba: &[u8], w: usize, h: usize) -> u32 {
+    let x0 = (w as f32 * 0.25) as usize;
+    let x1 = (w as f32 * 0.75) as usize;
+    let y_start = (h as f32 * 0.55) as usize;
+    let span = (x1 - x0).max(1) as f32;
+
+    let mut wood_rows = Vec::new();
+    for y in y_start..h {
+        let row = y * w;
+        let mut wood_px = 0usize;
+        for x in x0..x1 {
+            let off = (row + x) * 4;
+            let r = rgba[off] as i32;
+            let g = rgba[off + 1] as i32;
+            let b = rgba[off + 2] as i32;
+            // Warm wooden rack color: R > G > B with warm chroma
+            if (135..=245).contains(&r)
+                && (95..=210).contains(&g)
+                && (60..=165).contains(&b)
+                && (r - b) >= 42
+                && (r - g) >= 12
+            {
+                wood_px += 1;
+            }
+        }
+        if (wood_px as f32) / span >= 0.28 {
+            wood_rows.push(y as u32);
+        }
+    }
+
+    if let Some(&first_wood_y) = wood_rows.first() {
+        // Tiles sitting on the top rack shelf protrude slightly above the top edge of the wood
+        let margin = ((h as f32) * 0.03).round() as u32;
+        first_wood_y.saturating_sub(margin)
+    } else {
+        // Fallback if rack isn't visible
+        ((h as f32) * 0.74).round() as u32
+    }
+}
+
+/// Find exact seam x-coordinates dividing a merged horizontal strip of `count` tiles.
+fn find_strip_splits(rgba: &[u8], img_w: u32, bbox: BBox, count: u32) -> Vec<u32> {
+    let mut splits = Vec::with_capacity(count as usize + 1);
+    splits.push(bbox.x);
+    let step = (bbox.w as f32) / (count as f32);
+    let search_rad = (step * 0.14).round().max(2.0) as i32;
+
+    for i in 1..count {
+        let nominal = (bbox.x as f32 + step * (i as f32)).round() as i32;
+        let mut best_x = nominal;
+        let mut lowest_luma = f32::INFINITY;
+
+        let lo = (nominal - search_rad).max(bbox.x as i32 + 2);
+        let hi = (nominal + search_rad).min((bbox.x + bbox.w) as i32 - 2);
+        for cx in lo..=hi {
+            let mut sum = 0.0f32;
+            for cy in (bbox.y + 2)..(bbox.y + bbox.h - 2) {
+                let off = ((cy as usize) * (img_w as usize) + (cx as usize)) * 4;
+                let luma = 0.299 * (rgba[off] as f32)
+                    + 0.587 * (rgba[off + 1] as f32)
+                    + 0.114 * (rgba[off + 2] as f32);
+                sum += luma;
+            }
+            if sum < lowest_luma {
+                lowest_luma = sum;
+                best_x = cx;
+            }
+        }
+        splits.push(best_x as u32);
+    }
+    splits.push(bbox.x + bbox.w);
+    splits
+}
+
+fn median_f32(mut vals: Vec<f32>) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(f32::total_cmp);
+    vals[vals.len() / 2]
+}
+
+fn sort_tiles_reading_order(tiles: &mut [DetectedTile]) {
+    if tiles.len() <= 1 {
+        return;
+    }
+    let med_h = median_f32(tiles.iter().map(|t| t.bbox.h as f32).collect()).max(16.0);
+    let row_tol = med_h * 0.48;
+
+    // Sort by y first, assign row indices, then sort by (row, x)
+    tiles.sort_by(|a, b| a.bbox.cy().total_cmp(&b.bbox.cy()));
+    let mut row_ids = vec![0usize; tiles.len()];
+    let mut row_anchor_y = tiles[0].bbox.cy();
+    let mut cur_row = 0usize;
+    for i in 1..tiles.len() {
+        if (tiles[i].bbox.cy() - row_anchor_y).abs() > row_tol {
+            cur_row += 1;
+            row_anchor_y = tiles[i].bbox.cy();
+        }
+        row_ids[i] = cur_row;
+    }
+    let mut indexed: Vec<(usize, DetectedTile)> = row_ids
+        .into_iter()
+        .zip(tiles.iter().cloned())
+        .collect();
+    indexed.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.bbox.x.cmp(&b.bbox.x)));
+    for (dst, (_, src)) in tiles.iter_mut().zip(indexed) {
+        *dst = src;
+    }
+}
+
+fn group_table_sets(mut tiles: Vec<DetectedTile>) -> Vec<DetectedSet> {
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+    let med_w = median_f32(tiles.iter().map(|t| t.bbox.w as f32).collect()).max(16.0);
+    let med_h = median_f32(tiles.iter().map(|t| t.bbox.h as f32).collect()).max(20.0);
+    let row_tol = med_h * 0.45;
+    let gap_thresh = med_w * 0.42;
+
+    sort_tiles_reading_order(&mut tiles);
+
+    let mut sets: Vec<DetectedSet> = Vec::new();
+    let mut cur: Vec<DetectedTile> = Vec::new();
+
+    for tile in tiles {
+        let start_new = if let Some(prev) = cur.last() {
+            let dy = (tile.bbox.cy() - prev.bbox.cy()).abs();
+            let gap = (tile.bbox.x as f32) - ((prev.bbox.x + prev.bbox.w) as f32);
+            dy > row_tol || gap > gap_thresh
+        } else {
+            false
+        };
+
+        if start_new && !cur.is_empty() {
+            let bbox = union_bbox(&cur);
+            sets.push(DetectedSet {
+                tiles: std::mem::take(&mut cur),
+                bbox,
+            });
+        }
+        cur.push(tile);
+    }
+
+    if !cur.is_empty() {
+        let bbox = union_bbox(&cur);
+        sets.push(DetectedSet { tiles: cur, bbox });
+    }
+
+    sets
+}
+
+fn union_bbox(tiles: &[DetectedTile]) -> BBox {
+    let mut x0 = u32::MAX;
+    let mut y0 = u32::MAX;
+    let mut x1 = 0u32;
+    let mut y1 = 0u32;
+    for t in tiles {
+        x0 = x0.min(t.bbox.x);
+        y0 = y0.min(t.bbox.y);
+        x1 = x1.max(t.bbox.x + t.bbox.w);
+        y1 = y1.max(t.bbox.y + t.bbox.h);
+    }
+    BBox {
+        x: x0,
+        y: y0,
+        w: x1.saturating_sub(x0),
+        h: y1.saturating_sub(y0),
+    }
+}
