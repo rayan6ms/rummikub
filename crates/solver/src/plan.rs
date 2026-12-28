@@ -1,6 +1,6 @@
 use crate::types::{SolveResult, Tile, TileSet};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -203,18 +203,158 @@ pub fn compile_move_plan(table_sets: &[Vec<Tile>], result: &SolveResult) -> Move
         });
     }
 
-    // Sort ModifySet steps by anchor_set_idx so they read top-to-bottom on the table,
-    // followed by CreateSet steps.
-    steps.sort_by_key(|step| match step {
-        MoveStep::ModifySet { anchor_set_idx, .. } => (0usize, *anchor_set_idx),
-        MoveStep::CreateSet { .. } => (1usize, 0usize),
-    });
+    // Topologically order steps so consumers of a ModifySet's `removed` tiles execute BEFORE
+    // that ModifySet — allowing direct tile-to-destination drags with zero temporary parking
+    // whenever the dependency graph is acyclic.
+    let (steps, cycle_parking_drags) = order_steps_topologically(steps);
+    total_drags += cycle_parking_drags;
 
     MovePlan {
         steps,
         dissolved_sets,
         total_drags,
     }
+}
+
+/// Orders `steps` so that whenever step `B` pulls a tile from an anchored set `S` that
+/// `ModifySet(S)` removes, `B` runs *before* `ModifySet(S)`.
+///
+/// This eliminates unnecessary "pull out & park on felt" drags on all acyclic plans while
+/// keeping every tile at its live on-screen coordinates when its arrow is shown.
+/// Returns `(ordered_steps, extra_cycle_parking_drags)`.
+fn order_steps_topologically(steps: Vec<MoveStep>) -> (Vec<MoveStep>, u32) {
+    let n = steps.len();
+    if n <= 1 {
+        return (steps, 0);
+    }
+
+    let mut anchor_to_step: HashMap<usize, usize> = HashMap::new();
+    for (idx, step) in steps.iter().enumerate() {
+        if let MoveStep::ModifySet { anchor_set_idx, .. } = step {
+            anchor_to_step.insert(*anchor_set_idx, idx);
+        }
+    }
+
+    // Directed edge `consumer -> producer` means `consumer` must run before `producer`.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg: Vec<usize> = vec![0; n];
+
+    for (consumer_idx, step) in steps.iter().enumerate() {
+        let transfers = match step {
+            MoveStep::ModifySet { added, .. } => added.as_slice(),
+            MoveStep::CreateSet { transfers, .. } => transfers.as_slice(),
+        };
+        for tr in transfers {
+            if let TileSource::TableSet { set_idx } = tr.from
+                && let Some(&producer_idx) = anchor_to_step.get(&set_idx)
+                && producer_idx != consumer_idx
+                && !adj[consumer_idx].contains(&producer_idx)
+            {
+                adj[consumer_idx].push(producer_idx);
+                in_deg[producer_idx] += 1;
+            }
+        }
+    }
+
+    let step_sort_key = |idx: usize| -> (usize, usize, usize) {
+        let out_deg = adj[idx].len();
+        if out_deg > 0 {
+            // Consumers that unlock blocked ModifySets run first (most-unlocking first).
+            let primary_src = match &steps[idx] {
+                MoveStep::ModifySet { anchor_set_idx, .. } => *anchor_set_idx,
+                MoveStep::CreateSet { transfers, .. } => transfers
+                    .iter()
+                    .filter_map(|tr| match tr.from {
+                        TileSource::TableSet { set_idx } => Some(set_idx),
+                        TileSource::Rack => None,
+                    })
+                    .min()
+                    .unwrap_or(usize::MAX),
+            };
+            (0, usize::MAX - out_deg, primary_src)
+        } else {
+            // Independent steps: ModifySets top-to-bottom on table, then CreateSets.
+            match &steps[idx] {
+                MoveStep::ModifySet { anchor_set_idx, .. } => (1, *anchor_set_idx, idx),
+                MoveStep::CreateSet { .. } => (2, idx, 0),
+            }
+        }
+    };
+
+    let mut scheduled = vec![false; n];
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+
+    while order.len() < n {
+        let next = (0..n)
+            .filter(|&i| !scheduled[i] && in_deg[i] == 0)
+            .min_by_key(|&i| step_sort_key(i))
+            .or_else(|| {
+                // True cycle: break by choosing the unscheduled step with the fewest removed
+                // tiles to park on felt.
+                (0..n).filter(|&i| !scheduled[i]).min_by_key(|&i| match &steps[i] {
+                    MoveStep::ModifySet {
+                        removed,
+                        anchor_set_idx,
+                        ..
+                    } => (removed.len(), *anchor_set_idx),
+                    MoveStep::CreateSet { .. } => (usize::MAX, i),
+                })
+            })
+            .unwrap();
+
+        scheduled[next] = true;
+        order.push(next);
+        for &blocked in &adj[next] {
+            in_deg[blocked] = in_deg[blocked].saturating_sub(1);
+        }
+    }
+
+    let mut slots: Vec<Option<MoveStep>> = steps.into_iter().map(Some).collect();
+    let ordered: Vec<MoveStep> = order
+        .into_iter()
+        .map(|i| slots[i].take().unwrap())
+        .collect();
+
+    // Count genuine forward-parking drags (only occurs when a cycle forced a ModifySet
+    // to run before a later step that consumes one of its removed tiles).
+    let mut extra_parking_drags: u32 = 0;
+    for (i, step) in ordered.iter().enumerate() {
+        let MoveStep::ModifySet {
+            anchor_set_idx,
+            removed,
+            ..
+        } = step
+        else {
+            continue;
+        };
+        if removed.is_empty() {
+            continue;
+        }
+        // Check how many removed tiles are still needed by steps strictly after `i`
+        let mut remaining_needed: Vec<Tile> = Vec::new();
+        for later in &ordered[(i + 1)..] {
+            let transfers = match later {
+                MoveStep::ModifySet { added, .. } => added.as_slice(),
+                MoveStep::CreateSet { transfers, .. } => transfers.as_slice(),
+            };
+            for tr in transfers {
+                if tr.from == (TileSource::TableSet { set_idx: *anchor_set_idx }) {
+                    remaining_needed.push(tr.tile);
+                }
+            }
+        }
+        for &rem in removed {
+            if let Some(pos) = remaining_needed
+                .iter()
+                .position(|&t| t == rem || (t.is_joker() && rem.is_joker()))
+            {
+                remaining_needed.swap_remove(pos);
+                extra_parking_drags += 1;
+            }
+        }
+    }
+
+    (ordered, extra_parking_drags)
 }
 
 fn take_from_pool(

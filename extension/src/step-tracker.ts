@@ -1,5 +1,5 @@
 import { tileCode } from "./types";
-import type { MovePlan, Tile } from "./types";
+import type { MovePlan, StrategyPlan, Tile } from "./types";
 
 export const DOCK_W = 328;
 export const DOCK_GAP = 10;
@@ -11,6 +11,13 @@ export interface ParkedTileInfo {
   fromSetIdx: number;
   fromStepIdx: number;
   toStepIdx: number | null;
+}
+
+export interface PendingRemoval {
+  tile: Tile;
+  targetStepIdx: number | null;
+  /** "park" = needs temporary parking for a later step (cycle); "earlier" = consumer step is earlier and wasn't completed yet. */
+  reason: "park" | "earlier";
 }
 
 export interface PlanProvenance {
@@ -28,16 +35,21 @@ function tilesMatch(a: Tile, b: Tile): boolean {
   );
 }
 
+/** True only when a removed tile is consumed by a LATER step (requiring temporary felt parking). */
+export function isForwardPark(item: ParkedTileInfo): boolean {
+  return item.toStepIdx === null || item.toStepIdx > item.fromStepIdx;
+}
+
 /**
- * Links every tile pulled `OUT` in a `ModifySet` step to the later step that consumes it,
- * enabling destination annotations ("Park -> Step 5") and a live "Parked on felt" tray.
+ * Links every tile pulled `OUT` in a `ModifySet` step to the step that consumes it.
+ * When topological ordering runs consumers BEFORE producers (`toStepIdx < fromStepIdx`),
+ * those tiles are pulled directly to their destination with zero temporary parking.
  */
 export function buildPlanProvenance(plan: MovePlan): PlanProvenance {
   const outgoing: ParkedTileInfo[] = [];
   const removedTargets = new Map<number, (number | null)[]>();
   const transferProducers = new Map<number, (number | null)[]>();
 
-  // Record every tile pulled out by a ModifySet step, remembering its slot index.
   const outSlots: {
     info: ParkedTileInfo;
     removedIdx: number;
@@ -61,7 +73,6 @@ export function buildPlanProvenance(plan: MovePlan): PlanProvenance {
     }
   });
 
-  // Match incoming table_set transfers against outgoing tiles from that same set.
   plan.steps.forEach((step, stepIdx) => {
     const transfers = step.kind === "modify_set" ? step.added : step.transfers;
     const producers: (number | null)[] = transfers.map((tr) => {
@@ -90,8 +101,8 @@ export function buildPlanProvenance(plan: MovePlan): PlanProvenance {
 }
 
 /**
- * Returns tiles pulled out in already-completed steps whose consuming step
- * has not yet been completed.
+ * Returns ONLY genuinely forward-parked tiles (from a cycle) that were pulled out
+ * in already-completed steps and whose consuming step has not yet been completed.
  */
 export function getActiveParkedTiles(
   provenance: PlanProvenance,
@@ -99,7 +110,71 @@ export function getActiveParkedTiles(
 ): ParkedTileInfo[] {
   return provenance.outgoing.filter(
     (item) =>
+      isForwardPark(item) &&
       completedSteps.has(item.fromStepIdx) &&
       (item.toStepIdx === null || !completedSteps.has(item.toStepIdx)),
   );
+}
+
+/**
+ * Returns whether an incoming table transfer at `(stepIdx, transferIdx)` comes from
+ * an already-completed earlier ModifySet that had to park the tile on felt.
+ */
+export function isTransferFromParked(
+  stepIdx: number,
+  transferIdx: number,
+  provenance: PlanProvenance | null,
+  completedSteps: ReadonlySet<number>,
+): boolean {
+  const producer = provenance?.transferProducers.get(stepIdx)?.[transferIdx] ?? null;
+  return (
+    producer !== null && producer < stepIdx && completedSteps.has(producer)
+  );
+}
+
+/**
+ * Returns the subset of a ModifySet step's `removed` tiles that have NOT already
+ * been pulled away by a completed consumer step.
+ */
+export function getPendingRemovals(
+  stepIdx: number,
+  removed: readonly Tile[],
+  provenance: PlanProvenance | null,
+  completedSteps: ReadonlySet<number>,
+): PendingRemoval[] {
+  if (removed.length === 0) return [];
+  const targets = provenance?.removedTargets.get(stepIdx) ?? [];
+  const pending: PendingRemoval[] = [];
+
+  removed.forEach((tile, i) => {
+    const target = targets[i] ?? null;
+    if (target !== null && completedSteps.has(target)) {
+      return;
+    }
+    pending.push({
+      tile,
+      targetStepIdx: target,
+      reason: target !== null && target < stepIdx ? "earlier" : "park",
+    });
+  });
+  return pending;
+}
+
+/**
+ * Simple pure-rack plays with <= 3 total drags stay in Overview so all green arrows
+ * appear simultaneously (drag-drag-done with zero Spacebar taps). Complex moves or
+ * table rearrangements immediately spotlight Step 1.
+ */
+export function shouldStartInSpotlight(plan: StrategyPlan | null): boolean {
+  if (!plan || plan.move_plan.steps.length <= 1) return false;
+  if (plan.move_plan.total_drags > 3) return true;
+  for (const step of plan.move_plan.steps) {
+    if (step.kind === "modify_set") {
+      if (step.removed.length > 0) return true;
+      if (step.added.some((tr) => tr.from.kind !== "rack")) return true;
+    } else {
+      if (step.transfers.some((tr) => tr.from.kind !== "rack")) return true;
+    }
+  }
+  return false;
 }

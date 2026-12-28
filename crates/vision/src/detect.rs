@@ -47,6 +47,13 @@ pub struct DetectedSet {
 pub struct TurnState {
     pub in_match: bool,
     pub is_my_turn: bool,
+    /// True when the local player's avatar timer ring shows vivid low-time red warning.
+    /// Used only to keep an already-active turn alive during the final seconds.
+    #[serde(default)]
+    pub is_low_time: bool,
+    /// True when any opponent avatar shows the bright green active-turn ring.
+    #[serde(default)]
+    pub opponent_turn: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,8 +69,9 @@ pub struct BoardDetection {
     pub warnings: Vec<String>,
 }
 
-/// Fast (<0.05 ms) check for whether an active match is visible (wooden rack present)
-/// and whether it is currently the local player's turn (green timer ring around bottom-left avatar).
+/// Fast (<0.05 ms) check for whether an active match is visible (wooden rack present),
+/// whether it is currently the local player's turn (green or low-time red timer ring around
+/// bottom-left avatar), and whether an opponent's green turn ring is active.
 pub fn detect_turn_state(rgba: &[u8], width: u32, height: u32) -> TurnState {
     let w = width as usize;
     let h = height as usize;
@@ -71,6 +79,8 @@ pub fn detect_turn_state(rgba: &[u8], width: u32, height: u32) -> TurnState {
         return TurnState {
             in_match: false,
             is_my_turn: false,
+            is_low_time: false,
+            opponent_turn: false,
         };
     }
 
@@ -96,35 +106,77 @@ pub fn detect_turn_state(rgba: &[u8], width: u32, height: u32) -> TurnState {
         return TurnState {
             in_match: false,
             is_my_turn: false,
+            is_low_time: false,
+            opponent_turn: false,
         };
     }
 
-    // 2. Check for the bright green active-turn ring around the bottom-left player avatar
-    let ax0 = 0usize;
-    let ax1 = (w as f32 * 0.14) as usize;
-    let ay0 = (h as f32 * 0.72) as usize;
-    let ay1 = (h as f32 * 0.97) as usize;
+    // 2. Check bottom-left local player avatar at full pixel precision (stride 1 on small poll
+    //    frames; stride 2 on full-res frames) so thin drained timer arcs are never missed.
+    let stride = if w > 480 { 2 } else { 1 };
+    let (my_green, my_red) =
+        sample_avatar_ring_fractions(rgba, w, h, (0.0, 0.14, 0.72, 0.97), stride);
+    let is_my_turn = my_green >= 0.007;
+    let is_low_time = my_red >= 0.005;
+
+    // 3. Check standard opponent avatar positions (top-left, top-center, top-right, mid-left)
+    //    for an unmistakable bright green active-turn ring.
+    let opp_boxes: [(f32, f32, f32, f32); 4] = [
+        (0.00, 0.14, 0.01, 0.28),
+        (0.42, 0.58, 0.00, 0.22),
+        (0.86, 1.00, 0.01, 0.28),
+        (0.00, 0.14, 0.35, 0.63),
+    ];
+    let opponent_turn = !is_my_turn
+        && opp_boxes.iter().any(|&roi| {
+            let (g, _) = sample_avatar_ring_fractions(rgba, w, h, roi, stride);
+            g >= 0.009
+        });
+
+    TurnState {
+        in_match,
+        is_my_turn,
+        is_low_time,
+        opponent_turn,
+    }
+}
+
+fn sample_avatar_ring_fractions(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    roi: (f32, f32, f32, f32),
+    stride: usize,
+) -> (f32, f32) {
+    let (x0f, x1f, y0f, y1f) = roi;
+    let ax0 = ((w as f32) * x0f) as usize;
+    let ax1 = ((w as f32) * x1f).min(w as f32) as usize;
+    let ay0 = ((h as f32) * y0f) as usize;
+    let ay1 = ((h as f32) * y1f).min(h as f32) as usize;
     let mut green_px = 0usize;
-    let mut avatar_samples = 0usize;
-    for y in (ay0..ay1).step_by(2) {
+    let mut red_px = 0usize;
+    let mut samples = 0usize;
+
+    for y in (ay0..ay1).step_by(stride) {
         let row = y * w;
-        for x in (ax0..ax1).step_by(2) {
+        for x in (ax0..ax1).step_by(stride) {
             let off = (row + x) * 4;
             let r = rgba[off] as i32;
             let g = rgba[off + 1] as i32;
             let b = rgba[off + 2] as i32;
             if g >= 145 && (g - r) >= 42 && (g - b) >= 32 {
                 green_px += 1;
+            } else if r >= 195 && (r - g) >= 100 && (r - b) >= 100 {
+                red_px += 1;
             }
-            avatar_samples += 1;
+            samples += 1;
         }
     }
-    let is_my_turn = avatar_samples > 0 && (green_px as f32) / (avatar_samples as f32) >= 0.012;
-
-    TurnState {
-        in_match,
-        is_my_turn,
+    if samples == 0 {
+        return (0.0, 0.0);
     }
+    let denom = samples as f32;
+    ((green_px as f32) / denom, (red_px as f32) / denom)
 }
 
 /// Detect all table sets and rack tiles directly from an RGBA frame buffer.
@@ -151,8 +203,8 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
     let rack_top_y = detect_rack_top_y(rgba, w, h);
 
     // 2. Build cream tile body mask inside the playable region (excluding extreme left/right HUD margins)
-    let x_min = (w as f32 * 0.10) as usize;
-    let x_max = (w as f32 * 0.89) as usize;
+    let x_min = (w as f32 * 0.095) as usize;
+    let x_max = (w as f32 * 0.895) as usize;
     let y_min = (h as f32 * 0.02) as usize;
     let y_max = (h as f32 * 0.99) as usize;
 

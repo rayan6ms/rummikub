@@ -606,4 +606,57 @@ mod tests {
         let res = solve_board(&table, &rack, SolveOptions::default());
         assert!(!res.playable);
     }
+
+    #[test]
+    fn move_plan_orders_consumers_before_modify_sets_to_eliminate_parking() {
+        // Set 0: [3_R, 4_R, 5_R] -> edited to [4_R, 5_R, 6_R] (removes 3_R, adds 6_R from rack)
+        // New set: [3_R(from set 0), 3_B(rack), 3_K(rack)]
+        // Consumer CreateSet MUST run before ModifySet(0) so 3_R is dragged directly without parking!
+        let table = vec![parse_set(&["3_R", "4_R", "5_R"])];
+        let rack = parse_set(&["6_R", "3_B", "3_K"]);
+        let res = solve_board(&table, &rack, SolveOptions::default());
+        assert!(res.playable);
+        let plan = compile_move_plan(&table, &res);
+
+        assert_eq!(plan.steps.len(), 2);
+        assert!(
+            matches!(plan.steps[0], MoveStep::CreateSet { .. }),
+            "expected CreateSet first so 3_R is pulled directly without parking, got {:?}",
+            plan.steps
+        );
+        assert!(matches!(
+            plan.steps[1],
+            MoveStep::ModifySet { anchor_set_idx: 0, .. }
+        ));
+        assert_eq!(plan.total_drags, 4);
+    }
+
+    #[test]
+    fn move_plan_handles_two_set_swap_cycle_cleanly() {
+        // Set 0: [5_R, 5_B, 5_K, 6_R? no valid]: construct a synthetic 2-set swap via SolveResult
+        // Set 0 before: [4_R, 5_R, 6_R], after: [4_R, 5_R, 0_K] (removes 6_R, adds 0_K from set 1)
+        // Set 1 before: [6_B, 6_Y, 0_K], after: [6_B, 6_Y, 6_R] (removes 0_K, adds 6_R from set 0)
+        let table = vec![
+            parse_set(&["4_R", "5_R", "6_R"]),
+            parse_set(&["6_B", "6_Y", "0_K"]),
+        ];
+        let set0_after = TileSet::try_from_tiles(&parse_set(&["4_R", "5_R", "0_K"])).unwrap();
+        let set1_after = TileSet::try_from_tiles(&parse_set(&["6_B", "6_Y", "6_R"])).unwrap();
+        let res = SolveResult {
+            playable: true,
+            tiles_played: 0,
+            points_played: 0,
+            jokers_played: 0,
+            played_from_rack: Vec::new(),
+            remaining_rack: Vec::new(),
+            kept_sets: Vec::new(),
+            touched_sets: vec![0, 1],
+            new_sets: vec![set0_after.clone(), set1_after.clone()],
+            full_table: vec![set0_after, set1_after],
+        };
+        let plan = compile_move_plan(&table, &res);
+        assert_eq!(plan.steps.len(), 2);
+        // 2 placement drags + 1 genuine cycle parking drag = 3 total physical drags
+        assert_eq!(plan.total_drags, 3);
+    }
 }

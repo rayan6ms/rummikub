@@ -100,12 +100,16 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   let lastDetection: BoardDetection | null = null;
   let lastAnalysis: RunAnalysis | null = null;
   let manualOverride: { tableSets: Tile[][]; rack: Tile[] } | null = null;
-  let lastRackCount: number | null = null;
+  let prevTurnRackCount: number | null = null;
   let busy = false;
   let pollTimer: number | null = null;
   let settleTimer: number | null = null;
+  let retryTimer: number | null = null;
   let wasMyTurn = false;
   let wasInMatch = false;
+  let sawLobby = false;
+  let turnEndStreak = 0;
+  let lobbyMissStreak = 0;
   let userManuallyPickedMode = false;
   let canvasObserver: ResizeObserver | null = null;
   let observedCanvas: HTMLCanvasElement | null = null;
@@ -215,13 +219,76 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     syncDockLayout(canvas);
   };
 
+  const cancelRetryTimer = (): void => {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  /**
+   * Patches manual tile edits back onto the detected bounding boxes so overlay arrows
+   * still originate from the corrected tile's exact on-screen slot.
+   */
+  const patchDetectionWithManualTiles = (
+    base: BoardDetection,
+    tableSets: Tile[][],
+    rack: Tile[],
+  ): BoardDetection => {
+    const patchedTable = tableSets.map((set, sIdx) => {
+      const origSet = base.table_sets[sIdx];
+      const fallbackTileBBox = origSet?.tiles[origSet.tiles.length - 1]?.bbox ?? {
+        x: Math.round(base.width * 0.5),
+        y: Math.round(base.rack_top_y * 0.45),
+        w: 42,
+        h: 56,
+      };
+      const tiles = set.map((tile, tIdx) => {
+        const origTile = origSet?.tiles[tIdx];
+        return {
+          tile,
+          bbox: origTile ? origTile.bbox : fallbackTileBBox,
+          confidence: origTile ? origTile.confidence : 1,
+          margin: origTile ? origTile.margin : 1,
+        };
+      });
+      const bbox = origSet ? origSet.bbox : fallbackTileBBox;
+      return { tiles, bbox };
+    });
+
+    const fallbackRackBBox =
+      base.rack_tiles[base.rack_tiles.length - 1]?.bbox ?? {
+        x: Math.round(base.width * 0.5),
+        y: Math.round(base.rack_top_y + 12),
+        w: 42,
+        h: 56,
+      };
+    const patchedRack = rack.map((tile, rIdx) => {
+      const origTile = base.rack_tiles[rIdx];
+      return {
+        tile,
+        bbox: origTile ? origTile.bbox : fallbackRackBBox,
+        confidence: origTile ? origTile.confidence : 1,
+        margin: origTile ? origTile.margin : 1,
+      };
+    });
+
+    return {
+      ...base,
+      table_sets: patchedTable,
+      rack_tiles: patchedRack,
+      warnings: [],
+    };
+  };
+
   const resolveEffectiveMode = (
     detection: BoardDetection,
     currentMode: GameMode,
+    isNewTurn: boolean,
   ): GameMode => {
     const rackCount = detection.rack_tiles.length;
 
-    // 1. Empty table on turn 1 always requires a 30pt initial meld
+    // 1. Empty table always requires a 30pt initial meld
     if (
       detection.table_sets.length === 0 &&
       currentMode === "smart" &&
@@ -229,31 +296,46 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     ) {
       hud.setMode("initial_meld");
       hud.setModeNotice("Empty table — switched to 30pt opening mode.");
-      lastRackCount = rackCount;
+      if (isNewTurn || prevTurnRackCount === null) {
+        prevTurnRackCount = rackCount;
+      }
       return "initial_meld";
     }
 
-    // 2. Rack dropped by >=3 tiles after 30pt mode -> opening meld done, return to Normal
+    // 2. Only auto-switch 30pt -> Normal at the start of a NEW turn after rack shrunk by >= 3
+    //    (prevents mid-opening-turn manual re-scans from prematurely leaving 30pt mode).
     if (
+      isNewTurn &&
       currentMode === "initial_meld" &&
       detection.table_sets.length > 0 &&
-      lastRackCount !== null &&
-      lastRackCount - rackCount >= 3
+      prevTurnRackCount !== null &&
+      prevTurnRackCount - rackCount >= 3
     ) {
       hud.setMode("smart");
       hud.setModeNotice("30pt opening done — switched back to Normal mode.");
       userManuallyPickedMode = false;
-      lastRackCount = rackCount;
+      prevTurnRackCount = rackCount;
       return "smart";
     }
 
-    hud.setModeNotice(null);
-    lastRackCount = rackCount;
+    if (isNewTurn) {
+      hud.setModeNotice(null);
+      prevTurnRackCount = rackCount;
+    } else if (prevTurnRackCount === null) {
+      prevTurnRackCount = rackCount;
+    }
     return currentMode;
   };
 
-  const runSolve = async (): Promise<RunAnalysis | null> => {
+  const runSolve = async (
+    opts: { fromAutoTurn?: boolean; allowWarningRetry?: boolean } = {},
+  ): Promise<RunAnalysis | null> => {
     if (busy) return null;
+    const fromAutoTurn = opts.fromAutoTurn ?? false;
+    const allowWarningRetry = opts.allowWarningRetry ?? fromAutoTurn;
+    if (!fromAutoTurn) {
+      cancelRetryTimer();
+    }
     const canvas = findGameCanvas();
     if (!canvas) {
       hud.showError(
@@ -271,7 +353,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       const analysis = await analyzeCanvas(
         canvas,
         hud.getMode(),
-        resolveEffectiveMode,
+        (det, curMode) => resolveEffectiveMode(det, curMode, fromAutoTurn),
       );
       lastDetection = analysis.detection;
       lastAnalysis = analysis;
@@ -283,6 +365,40 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       overlay.setVisible(!hud.isCollapsed());
       overlay.render(analysis.detection, primaryPlan);
       overlay.setStepState(initialStep, hud.getCompletedSteps(), false);
+
+      // If auto-turn caught a tile mid-animation, silently retry once 650ms later
+      if (
+        allowWarningRetry &&
+        analysis.detection.warnings.length > 0 &&
+        wasMyTurn
+      ) {
+        const prevWarnCount = analysis.detection.warnings.length;
+        cancelRetryTimer();
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          if (!wasMyTurn || busy || manualOverride) return;
+          void (async () => {
+            const c = findGameCanvas();
+            if (!c) return;
+            try {
+              const retry = await analyzeCanvas(c, hud.getMode());
+              if (!wasMyTurn || manualOverride) return;
+              if (retry.detection.warnings.length < prevWarnCount) {
+                lastDetection = retry.detection;
+                lastAnalysis = retry;
+                const retryPlan = retry.advice.plans[0] ?? null;
+                const retryStep = hud.renderAnalysis(retry, false);
+                syncDockLayout(c);
+                overlay.setVisible(!hud.isCollapsed());
+                overlay.render(retry.detection, retryPlan);
+                overlay.setStepState(retryStep, hud.getCompletedSteps(), false);
+              }
+            } catch {
+              // Keep original scan result if silent retry fails
+            }
+          })();
+        }, 650);
+      }
       return analysis;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -300,6 +416,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     overrideRack?: Tile[],
   ): Promise<void> => {
     if (!lastDetection || !lastAnalysis || busy) return;
+    cancelRetryTimer();
     if (overrideTable && overrideRack) {
       manualOverride = { tableSets: overrideTable, rack: overrideRack };
     }
@@ -311,7 +428,11 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     try {
       const { advice, solveMs } = await reRecommendBoard(tableSets, rack, mode);
       const effectiveDetection: BoardDetection = manualOverride
-        ? { ...lastDetection, warnings: [] }
+        ? patchDetectionWithManualTiles(
+            lastDetection,
+            manualOverride.tableSets,
+            manualOverride.rack,
+          )
         : lastDetection;
       const updated: RunAnalysis = {
         detection: effectiveDetection,
@@ -330,6 +451,22 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     }
   };
 
+  const clearTurnState = (): void => {
+    wasMyTurn = false;
+    turnEndStreak = 0;
+    cancelRetryTimer();
+    if (settleTimer !== null) {
+      window.clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    hud.setTurnStatus("waiting");
+    overlay.clear();
+    hud.clearResult();
+    lastDetection = null;
+    lastAnalysis = null;
+    manualOverride = null;
+  };
+
   const setAutoTurn = (enabled: boolean): void => {
     if (pollTimer !== null) {
       window.clearInterval(pollTimer);
@@ -339,6 +476,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       window.clearTimeout(settleTimer);
       settleTimer = null;
     }
+    cancelRetryTimer();
     if (!enabled) {
       hud.setTurnStatus("paused");
       return;
@@ -346,6 +484,8 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
 
     wasMyTurn = false;
     wasInMatch = false;
+    turnEndStreak = 0;
+    lobbyMissStreak = 0;
     hud.setTurnStatus("lobby");
     pollTimer = window.setInterval(() => {
       if (busy) return;
@@ -356,49 +496,82 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       void checkCanvasTurnState(canvas)
         .then((turn) => {
           if (!turn.in_match) {
-            hud.setTurnStatus("lobby");
             if (wasInMatch || wasMyTurn) {
+              // Debounce 3 polls (1.2s) so brief modals/animations never reset an active match
+              lobbyMissStreak += 1;
+              if (lobbyMissStreak < 3) return;
               wasInMatch = false;
               wasMyTurn = false;
-              lastRackCount = null;
+              sawLobby = true;
+              turnEndStreak = 0;
+              lobbyMissStreak = 0;
+              prevTurnRackCount = null;
               manualOverride = null;
               userManuallyPickedMode = false;
+              cancelRetryTimer();
+              if (settleTimer !== null) {
+                window.clearTimeout(settleTimer);
+                settleTimer = null;
+              }
               hud.setMode("smart");
               hud.setModeNotice(null);
+              hud.setTurnStatus("lobby");
               overlay.clear();
               hud.clearResult();
               hud.setCollapsed(true);
+            } else {
+              sawLobby = true;
+              hud.setTurnStatus("lobby");
+              if (!hud.isCollapsed() && !lastAnalysis) {
+                hud.setCollapsed(true);
+              }
             }
             return;
           }
 
+          lobbyMissStreak = 0;
+
           if (!wasInMatch) {
             wasInMatch = true;
             hud.setCollapsed(false);
+            // Every fresh match starting from the lobby requires a 30pt initial meld,
+            // even when an opponent goes first and puts sets on the table before Turn 1!
+            if (sawLobby) {
+              prevTurnRackCount = null;
+              userManuallyPickedMode = false;
+              hud.setMode("initial_meld");
+              hud.setModeNotice("New match — 30pt opening mode active.");
+            }
             syncDockLayout(canvas);
           }
 
           if (turn.is_my_turn && !wasMyTurn) {
             wasMyTurn = true;
+            turnEndStreak = 0;
             hud.setTurnStatus("settling");
             if (settleTimer !== null) window.clearTimeout(settleTimer);
             settleTimer = window.setTimeout(() => {
               settleTimer = null;
-              void runSolve();
+              void runSolve({ fromAutoTurn: true, allowWarningRetry: true });
             }, 450);
-          } else if (!turn.is_my_turn && wasMyTurn) {
-            wasMyTurn = false;
-            hud.setTurnStatus("waiting");
-            if (settleTimer !== null) {
-              window.clearTimeout(settleTimer);
-              settleTimer = null;
+          } else if (wasMyTurn) {
+            if (turn.opponent_turn) {
+              // An opponent's green ring lit up: confirm turn end after 2 polls (800ms)
+              turnEndStreak += 1;
+              if (turnEndStreak >= 2) {
+                clearTurnState();
+              }
+            } else if (turn.is_my_turn || turn.is_low_time) {
+              // Keep active plan & arrows alive throughout green AND low-time red countdown!
+              turnEndStreak = 0;
+            } else {
+              // Debounce 4 polls (1.6s) before clearing in case the arc briefly flashed/drained
+              turnEndStreak += 1;
+              if (turnEndStreak >= 4) {
+                clearTurnState();
+              }
             }
-            overlay.clear();
-            hud.clearResult();
-            lastDetection = null;
-            lastAnalysis = null;
-            manualOverride = null;
-          } else if (!turn.is_my_turn) {
+          } else {
             hud.setTurnStatus("waiting");
           }
         })
@@ -434,9 +607,9 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
         void reRunMode(mode);
       },
       onSelectPlan: (planIdx) => {
-        if (!lastDetection || !lastAnalysis) return;
+        if (!lastAnalysis) return;
         const plan = lastAnalysis.advice.plans[planIdx] ?? null;
-        overlay.render(lastDetection, plan);
+        overlay.render(lastAnalysis.detection, plan);
       },
       onStepStateChange: (stepIdx, completed, allDone) => {
         overlay.setStepState(stepIdx, completed, allDone);
@@ -455,6 +628,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     {
       initialMode,
       initialAutoTurn,
+      initialCollapsed: initialAutoTurn,
     },
   );
 
@@ -474,17 +648,24 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       void runSolve();
     } else if (
       (e.code === "Space" || e.code === "KeyD" || e.code === "ArrowRight") &&
+      !hud.isCollapsed() &&
       lastAnalysis?.advice.playable
     ) {
       e.preventDefault();
       hud.stepBy(1);
     } else if (
       (e.code === "KeyA" || e.code === "ArrowLeft") &&
+      !hud.isCollapsed() &&
       lastAnalysis?.advice.playable
     ) {
       e.preventDefault();
       hud.stepBy(-1);
     } else if (e.code === "Escape") {
+      if (hud.handleEscape()) {
+        e.preventDefault();
+        return;
+      }
+      cancelRetryTimer();
       overlay.clear();
       hud.clearResult();
       lastDetection = null;

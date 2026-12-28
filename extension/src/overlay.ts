@@ -1,4 +1,8 @@
-import { buildPlanProvenance } from "./step-tracker";
+import {
+  buildPlanProvenance,
+  getPendingRemovals,
+  isTransferFromParked,
+} from "./step-tracker";
 import type { PlanProvenance } from "./step-tracker";
 import { setLetter, tileCode } from "./types";
 import type {
@@ -44,6 +48,7 @@ export class CanvasOverlay {
   private detection: BoardDetection | null = null;
   private plan: StrategyPlan | null = null;
   private provenance: PlanProvenance | null = null;
+  private createSetZones: Map<number, BBox> = new Map();
   private debugMode = false;
   private visible = true;
   /** `null` = Overview ("All"), number = spotlight a specific step index with live arrows */
@@ -127,6 +132,9 @@ export class CanvasOverlay {
     this.detection = detection;
     this.plan = plan;
     this.provenance = plan ? buildPlanProvenance(plan.move_plan) : null;
+    this.createSetZones = plan
+      ? this.computeCreateSetZones(detection, plan)
+      : new Map();
     this.activeStepIdx = null;
     this.completedSteps.clear();
     this.allDone = false;
@@ -138,6 +146,7 @@ export class CanvasOverlay {
     this.detection = null;
     this.plan = null;
     this.provenance = null;
+    this.createSetZones.clear();
     this.activeStepIdx = null;
     this.completedSteps.clear();
     this.allDone = false;
@@ -174,7 +183,12 @@ export class CanvasOverlay {
     }
 
     const plan = this.plan;
-    if (!plan || !plan.solution.playable) return;
+    if (!plan || !plan.solution.playable) {
+      if (det.in_match) {
+        this.drawNoMoveDrawHint(det);
+      }
+      return;
+    }
 
     // When all steps are completed, leave the board completely unobstructed so
     // the player can inspect their final board and hit End Turn cleanly.
@@ -263,14 +277,15 @@ export class CanvasOverlay {
       this.drawRackHighlight(rt.bbox, det.height);
     }
 
-    // 4. For simple moves (<= 3 drags), draw live curved arrows directly on the overview
-    if (plan.move_plan.total_drags <= 3) {
+    // 4. For simple moves (<= 3 drags) or any single-step plan, draw live curved arrows directly
+    if (plan.move_plan.total_drags <= 3 || plan.move_plan.steps.length === 1) {
       const usedRack = new Set<number>();
       const usedTableTiles = new Set<string>();
-      for (const step of plan.move_plan.steps) {
+      plan.move_plan.steps.forEach((step, stepIdx) => {
         if (step.kind === "modify_set") {
           const dstSet = det.table_sets[step.anchor_set_idx];
-          if (!dstSet) continue;
+          if (!dstSet) return;
+          const usedSlots = new Set<number>();
           for (const tr of step.added) {
             const srcTile = this.locateSourceTile(
               det,
@@ -284,6 +299,7 @@ export class CanvasOverlay {
               dstSet.bbox,
               step.after,
               tr.tile,
+              usedSlots,
             );
             const startPt = pickEdgeStart(
               srcTile.bbox,
@@ -302,10 +318,16 @@ export class CanvasOverlay {
             );
           }
         } else {
-          // Single-step CreateSet overview: draw open felt drop zone + arrows
-          this.drawCreateSetVisual(det, step, 0, touchedLabels, usedRack, usedTableTiles);
+          this.drawCreateSetVisual(
+            det,
+            step,
+            stepIdx,
+            touchedLabels,
+            usedRack,
+            usedTableTiles,
+          );
         }
-      }
+      });
     }
   }
 
@@ -335,15 +357,15 @@ export class CanvasOverlay {
 
     const usedRack = new Set<number>();
     const usedTableTiles = new Set<string>();
-    const producers = this.provenance?.transferProducers.get(stepIdx) ?? [];
 
     if (step.kind === "modify_set") {
       const dstSet = det.table_sets[step.anchor_set_idx];
       if (!dstSet) return;
 
       // Determine where arrows attach so we place the set-letter badge away from arrowheads
+      const usedSlots = new Set<number>();
       const attachPoints = step.added.map((tr) =>
-        this.pickAttachPoint(dstSet.bbox, step.after, tr.tile),
+        this.pickAttachPoint(dstSet.bbox, step.after, tr.tile, usedSlots),
       );
       const leftOrTopIncoming = attachPoints.some(
         (pt) => pt.side === "left" || pt.side === "top",
@@ -359,14 +381,15 @@ export class CanvasOverlay {
         leftOrTopIncoming ? "tr" : "tl",
       );
 
-      // Mark outgoing tiles that are being pulled out of this anchored set
-      if (step.removed.length > 0) {
-        const targets = this.provenance?.removedTargets.get(stepIdx) ?? [];
-        const remQueue = step.removed.map((tile, idx) => ({
-          tile,
-          targetStepIdx: targets[idx] ?? null,
-          used: false,
-        }));
+      // Only mark outgoing tiles that have NOT already been pulled away by a completed step
+      const pendingOut = getPendingRemovals(
+        stepIdx,
+        step.removed,
+        this.provenance,
+        this.completedSteps,
+      );
+      if (pendingOut.length > 0) {
+        const remQueue = pendingOut.map((item) => ({ ...item, used: false }));
         for (const dt of dstSet.tiles) {
           const item = remQueue.find(
             (q) =>
@@ -396,11 +419,14 @@ export class CanvasOverlay {
         if (!srcTile) return;
 
         const isRack = tr.from.kind === "rack";
-        const producerStep = producers[i] ?? null;
         const isAlreadyParked =
           !isRack &&
-          producerStep !== null &&
-          this.completedSteps.has(producerStep);
+          isTransferFromParked(
+            stepIdx,
+            i,
+            this.provenance,
+            this.completedSteps,
+          );
 
         const color = isRack ? COLOR_RACK : COLOR_TABLE;
         const marker = isRack
@@ -450,9 +476,7 @@ export class CanvasOverlay {
     usedRack: Set<number>,
     usedTableTiles: Set<string>,
   ): void {
-    const producers = this.provenance?.transferProducers.get(stepIdx) ?? [];
-
-    // 1. Resolve all source tile positions first so we can place the drop zone nearby
+    // 1. Resolve all source tile positions first
     const located: {
       tile: Tile;
       from: TileSource;
@@ -466,34 +490,21 @@ export class CanvasOverlay {
         usedRack,
         usedTableTiles,
       );
-      const producerStep = producers[i] ?? null;
       const isParked =
         tr.from.kind === "table_set" &&
-        producerStep !== null &&
-        this.completedSteps.has(producerStep);
+        isTransferFromParked(stepIdx, i, this.provenance, this.completedSteps);
       return { tile: tr.tile, from: tr.from, srcTile, isParked };
     });
 
-    // Compute source centroid to pick the nearest open felt drop zone
-    let sumX = 0;
-    let sumY = 0;
-    let count = 0;
-    for (const item of located) {
-      if (!item.srcTile) continue;
-      sumX += item.srcTile.bbox.x + item.srcTile.bbox.w / 2;
-      sumY += item.srcTile.bbox.y + item.srcTile.bbox.h / 2;
-      count++;
-    }
-    const centroid =
-      count > 0
-        ? { x: sumX / count, y: sumY / count }
-        : { x: det.width * 0.5, y: det.rack_top_y * 0.5 };
-
-    const dropZone = this.findOpenFeltZone(
-      det,
-      step.after.tiles.length,
-      centroid,
-    );
+    // Use the precomputed non-overlapping drop zone for this CreateSet step
+    const dropZone =
+      this.createSetZones.get(stepIdx) ??
+      this.findOpenFeltZone(
+        det,
+        step.after.tiles.length,
+        this.computeCentroid(located, det),
+        [],
+      );
     const slotCenters = this.drawNewSetDropZone(
       dropZone,
       step.after.tiles,
@@ -551,13 +562,76 @@ export class CanvasOverlay {
   }
 
   /**
+   * Precomputes non-overlapping open felt drop zones for EVERY CreateSet step in the plan
+   * so consecutive new sets (e.g. Turn 1 multi-set melds or multi-set rearrangements)
+   * never recommend placing two new sets on top of each other.
+   */
+  private computeCreateSetZones(
+    det: BoardDetection,
+    plan: StrategyPlan,
+  ): Map<number, BBox> {
+    const zones = new Map<number, BBox>();
+    const reserved: BBox[] = [];
+    const usedRack = new Set<number>();
+    const usedTableTiles = new Set<string>();
+
+    plan.move_plan.steps.forEach((step, stepIdx) => {
+      if (step.kind !== "create_set") return;
+      const located = step.transfers.map((tr) => ({
+        srcTile: this.locateSourceTile(
+          det,
+          tr.from,
+          tr.tile,
+          usedRack,
+          usedTableTiles,
+        ),
+      }));
+      const centroid = this.computeCentroid(located, det);
+      const zone = this.findOpenFeltZone(
+        det,
+        step.after.tiles.length,
+        centroid,
+        reserved,
+      );
+      zones.set(stepIdx, zone);
+      reserved.push({
+        x: zone.x - 10,
+        y: zone.y - 10,
+        w: zone.w + 20,
+        h: zone.h + 20,
+      });
+    });
+
+    return zones;
+  }
+
+  private computeCentroid(
+    located: { srcTile: DetectedTile | null }[],
+    det: BoardDetection,
+  ): { x: number; y: number } {
+    let sumX = 0;
+    let sumY = 0;
+    let count = 0;
+    for (const item of located) {
+      if (!item.srcTile) continue;
+      sumX += item.srcTile.bbox.x + item.srcTile.bbox.w / 2;
+      sumY += item.srcTile.bbox.y + item.srcTile.bbox.h / 2;
+      count++;
+    }
+    return count > 0
+      ? { x: sumX / count, y: sumY / count }
+      : { x: det.width * 0.5, y: det.rack_top_y * 0.5 };
+  }
+
+  /**
    * Finds the cleanest open felt rectangle on the table (avoiding existing sets,
-   * player avatars on the left, sort/+ buttons on the right, and the rack below).
+   * previously reserved CreateSet drop zones, player avatars, sort/+ buttons, and rack).
    */
   private findOpenFeltZone(
     det: BoardDetection,
     tileCount: number,
     centroid: { x: number; y: number },
+    extraObstacles: BBox[],
   ): BBox {
     let tileW = 42;
     let tileH = 56;
@@ -580,12 +654,15 @@ export class CanvasOverlay {
     const minY = Math.round(det.height * 0.05);
     const maxY = Math.max(minY, Math.round(det.rack_top_y) - zoneH - 18);
 
-    const obstacles = det.table_sets.map((s) => ({
-      x: s.bbox.x - 8,
-      y: s.bbox.y - 8,
-      w: s.bbox.w + 16,
-      h: s.bbox.h + 16,
-    }));
+    const obstacles = [
+      ...det.table_sets.map((s) => ({
+        x: s.bbox.x - 8,
+        y: s.bbox.y - 8,
+        w: s.bbox.w + 16,
+        h: s.bbox.h + 16,
+      })),
+      ...extraObstacles,
+    ];
 
     let best: BBox = {
       x: Math.round((minX + maxX) / 2),
@@ -837,21 +914,90 @@ export class CanvasOverlay {
     dstBBox: BBox,
     after: { kind: "run" | "group"; tiles: Tile[] },
     incoming: Tile,
+    usedSlots: Set<number>,
   ): { x: number; y: number; side: "left" | "right" | "top" } {
     const cy = dstBBox.y + dstBBox.h / 2;
     const wanted = tileCode(incoming);
-    const idx = after.tiles.findIndex(
-      (t) =>
-        tileCode(t) === wanted ||
-        (incoming.kind === "joker" && t.kind === "joker"),
+    let idx = after.tiles.findIndex(
+      (t, i) =>
+        !usedSlots.has(i) &&
+        (tileCode(t) === wanted ||
+          (incoming.kind === "joker" && t.kind === "joker")),
     );
+    if (idx < 0) {
+      idx = after.tiles.findIndex(
+        (t) =>
+          tileCode(t) === wanted ||
+          (incoming.kind === "joker" && t.kind === "joker"),
+      );
+    }
+    if (idx >= 0) {
+      usedSlots.add(idx);
+    }
     if (idx === 0) {
       return { x: dstBBox.x - 8, y: cy, side: "left" };
     }
     if (idx === after.tiles.length - 1) {
       return { x: dstBBox.x + dstBBox.w + 8, y: cy, side: "right" };
     }
-    return { x: dstBBox.x + dstBBox.w / 2, y: dstBBox.y - 8, side: "top" };
+    const frac =
+      idx > 0 && after.tiles.length > 0 ? (idx + 0.5) / after.tiles.length : 0.5;
+    return {
+      x: dstBBox.x + dstBBox.w * frac,
+      y: dstBBox.y - 8,
+      side: "top",
+    };
+  }
+
+  /** Subtle, non-blocking outline & badge on the bottom-right `+` draw button when no move exists. */
+  private drawNoMoveDrawHint(det: BoardDetection): void {
+    const scale = this.badgeScale();
+    const rx = Math.round(det.width * 0.888);
+    const ry = Math.round(det.height * 0.602);
+    const rw = Math.round(det.width * 0.088);
+    const rh = Math.round(det.height * 0.375);
+
+    this.svg.appendChild(
+      el("rect", {
+        x: String(rx),
+        y: String(ry),
+        width: String(rw),
+        height: String(rh),
+        rx: "16",
+        fill: "rgba(245, 158, 11, 0.10)",
+        stroke: COLOR_TABLE,
+        "stroke-width": "3",
+        "stroke-dasharray": "7 5",
+      }),
+    );
+
+    const pillH = Math.round(22 * scale);
+    const pillW = Math.round(64 * scale);
+    const px = rx + Math.round((rw - pillW) / 2);
+    const py = Math.max(4, ry - pillH - 4);
+    this.svg.appendChild(
+      el("rect", {
+        x: String(px),
+        y: String(py),
+        width: String(pillW),
+        height: String(pillH),
+        rx: "6",
+        fill: COLOR_TABLE,
+        stroke: "#0d192b",
+        "stroke-width": "1.2",
+      }),
+    );
+    const txt = el("text", {
+      x: String(px + pillW / 2),
+      y: String(py + pillH * 0.72),
+      "text-anchor": "middle",
+      "font-family": "ui-sans-serif, system-ui, sans-serif",
+      "font-size": String(Math.round(11.5 * scale)),
+      "font-weight": "900",
+      fill: "#0d192b",
+    });
+    txt.textContent = "DRAW";
+    this.svg.appendChild(txt);
   }
 
   private drawDimBox(b: BBox, opacity: number): void {

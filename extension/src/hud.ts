@@ -4,9 +4,13 @@ import {
   DOCK_W,
   EDGE_PAD,
   getActiveParkedTiles,
+  getPendingRemovals,
+  isTransferFromParked,
+  shouldStartInSpotlight,
 } from "./step-tracker";
 import type { PlanProvenance } from "./step-tracker";
 import {
+  isValidTileSet,
   parseTileCode,
   setLetter,
   tileAccessibleName,
@@ -52,6 +56,7 @@ export interface HudCallbacks {
 export interface HudOptions {
   initialMode?: GameMode;
   initialAutoTurn?: boolean;
+  initialCollapsed?: boolean;
 }
 
 interface EditorSelection {
@@ -819,6 +824,22 @@ textarea:focus-visible {
   padding: 4px 6px;
   border-radius: 6px;
   background: #0f1d30;
+  border: 1px solid transparent;
+}
+.visual-set-row.flagged {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(251, 191, 36, 0.55);
+}
+.set-flag-badge {
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #f59e0b;
+  color: #0d192b;
+  margin-right: 2px;
 }
 .add-tile-btn {
   width: 24px;
@@ -1069,6 +1090,13 @@ export class SolverHud {
     this.dock.appendChild(this.footer);
 
     this.renderBody();
+    if (options.initialCollapsed) {
+      this.dock.classList.add("collapsed");
+      this.collapseBtn.innerHTML = ICON_PLUS;
+      this.collapseBtn.title = "Expand panel";
+      this.collapseBtn.setAttribute("aria-label", "Expand panel");
+      this.collapseBtn.setAttribute("aria-expanded", "false");
+    }
     document.documentElement.appendChild(this.host);
   }
 
@@ -1124,6 +1152,32 @@ export class SolverHud {
     this.editorOpen = false;
     this.editorSelection = null;
     this.renderBody();
+  }
+
+  /**
+   * Handles Escape progressively so pressing Esc closes pickers/drawers first
+   * instead of immediately wiping the current board solution.
+   * Returns true if Escape was consumed by a UI drawer/picker.
+   */
+  handleEscape(): boolean {
+    if (this.editorSelection !== null) {
+      this.editorSelection = null;
+      this.renderBody();
+      return true;
+    }
+    if (this.editorOpen) {
+      this.editorOpen = false;
+      this.renderBody();
+      return true;
+    }
+    if (this.settingsOpen) {
+      this.settingsOpen = false;
+      this.settingsBtn.classList.remove("active");
+      this.settingsBtn.setAttribute("aria-expanded", "false");
+      this.renderBody();
+      return true;
+    }
+    return false;
   }
 
   /** Position cleanly beside the game canvas using shared layout constants. */
@@ -1216,7 +1270,12 @@ export class SolverHud {
         this.activeStepIdx = 0;
       }
     } else if (this.activeStepIdx === null) {
-      this.activeStepIdx = delta > 0 ? 0 : len - 1;
+      if (len === 1 && delta > 0) {
+        this.completedSteps.add(0);
+        this.allDone = true;
+      } else {
+        this.activeStepIdx = delta > 0 ? 0 : len - 1;
+      }
     } else if (delta > 0) {
       this.completedSteps.add(this.activeStepIdx);
       const next = this.activeStepIdx + 1;
@@ -1280,9 +1339,9 @@ export class SolverHud {
       ? buildPlanProvenance(firstPlan.move_plan)
       : null;
     this.syncDraftFromDetection(analysis.detection);
-    // On multi-step moves, spotlight Step 1 immediately so live arrows appear with zero extra clicks
-    this.activeStepIdx =
-      firstPlan && firstPlan.move_plan.steps.length >= 2 ? 0 : null;
+    // Keep simple <=3-drag pure-rack turns in Overview (all arrows at once);
+    // spotlight Step 1 immediately on complex or multi-dependency moves.
+    this.activeStepIdx = shouldStartInSpotlight(firstPlan) ? 0 : null;
     this.setCollapsed(false);
     this.renderBody();
     return this.activeStepIdx;
@@ -1307,9 +1366,12 @@ export class SolverHud {
     this.draftRackText = this.draftRack.map((t) => tileCode(t)).join(" ");
   }
 
-  private openFixTiles(): void {
+  private openFixTiles(expandTable = false): void {
     this.settingsOpen = true;
     this.editorOpen = true;
+    if (expandTable) {
+      this.showTableInVisual = true;
+    }
     this.settingsBtn.classList.add("active");
     this.settingsBtn.setAttribute("aria-expanded", "true");
     this.renderBody();
@@ -1371,7 +1433,7 @@ export class SolverHud {
       fixBtn.type = "button";
       fixBtn.className = "mini-btn active";
       fixBtn.textContent = "Fix Tiles";
-      fixBtn.addEventListener("click", () => this.openFixTiles());
+      fixBtn.addEventListener("click", () => this.openFixTiles(true));
       actions.appendChild(fixBtn);
       warnBox.appendChild(actions);
       this.body.appendChild(warnBox);
@@ -1381,7 +1443,7 @@ export class SolverHud {
       const manualNotice = document.createElement("div");
       manualNotice.className = "notice-bar";
       manualNotice.textContent =
-        "Manual tiles active — follow the steps below (overlay arrows match original scan).";
+        "Manual tiles active — edited tiles synced to overlay.";
       this.body.appendChild(manualNotice);
     }
 
@@ -1451,10 +1513,17 @@ export class SolverHud {
         this.selectedPlanIdx === 0
           ? advice.headline
           : formatSecondaryHeadline(plan);
-      const subText =
+      const hasQuickBackup =
+        this.selectedPlanIdx === 0 &&
+        plan.move_plan.total_drags >= 8 &&
+        advice.plans.some((p) => p.kind === "quick_play");
+      const baseSub =
         this.selectedPlanIdx === 0
           ? advice.tip
           : `${plan.reason} · ${plan.move_plan.total_drags} drag${plan.move_plan.total_drags === 1 ? "" : "s"} · ${plan.rack_after.deadwood_points} pts left`;
+      const subText = hasQuickBackup
+        ? `${baseSub} · Quick backup available if low on time`
+        : baseSub;
       verdict.innerHTML = `<div class="verdict-title">${escapeHtml(titleText)}</div><div class="verdict-sub">${escapeHtml(subText)}</div>`;
       this.body.appendChild(verdict);
     }
@@ -1480,7 +1549,7 @@ export class SolverHud {
           this.completedSteps.clear();
           this.allDone = false;
           this.provenance = buildPlanProvenance(p.move_plan);
-          this.activeStepIdx = p.move_plan.steps.length >= 2 ? 0 : null;
+          this.activeStepIdx = shouldStartInSpotlight(p) ? 0 : null;
           this.callbacks.onSelectPlan(idx);
           this.callbacks.onStepStateChange(
             this.activeStepIdx,
@@ -1695,8 +1764,15 @@ export class SolverHud {
     const head = document.createElement("div");
     head.className = "step-head";
 
-    const producers = this.provenance?.transferProducers.get(idx) ?? [];
-    const removedTargets = this.provenance?.removedTargets.get(idx) ?? [];
+    const pendingRemovals =
+      step.kind === "modify_set"
+        ? getPendingRemovals(
+            idx,
+            step.removed,
+            this.provenance,
+            this.completedSteps,
+          )
+        : [];
 
     if (step.kind === "modify_set") {
       const letter = touchedLabels.get(step.anchor_set_idx) ?? "?";
@@ -1717,14 +1793,14 @@ export class SolverHud {
     actionLine.className = "step-action-copy";
     actionLine.textContent = this.describeStepAction(
       step,
+      idx,
       touchedLabels,
-      producers,
-      removedTargets,
+      pendingRemovals,
     );
     card.appendChild(actionLine);
 
-    // Removed (OUT) tiles shown as real mini colored chips (zero raw "11Y" codes!)
-    if (step.kind === "modify_set" && step.removed.length > 0) {
+    // Only show Pull Out chips for tiles that have NOT already been moved in an earlier step
+    if (pendingRemovals.length > 0) {
       const outBox = document.createElement("div");
       outBox.className = "out-section";
       const outLbl = document.createElement("span");
@@ -1732,15 +1808,17 @@ export class SolverHud {
       outLbl.textContent = "Pull out";
       outBox.appendChild(outLbl);
 
-      step.removed.forEach((tile, rIdx) => {
+      pendingRemovals.forEach((rem) => {
         const wrap = document.createElement("span");
         wrap.className = "out-chip-wrap";
-        wrap.appendChild(makeTileChip(tile, "kept", true));
-        const target = removedTargets[rIdx] ?? null;
-        if (target !== null) {
+        wrap.appendChild(makeTileChip(rem.tile, "kept", true));
+        if (rem.targetStepIdx !== null) {
           const note = document.createElement("span");
           note.className = "out-arrow-note";
-          note.textContent = `park → Step ${target + 1}`;
+          note.textContent =
+            rem.reason === "earlier"
+              ? `used in Step ${rem.targetStepIdx + 1}`
+              : `park → Step ${rem.targetStepIdx + 1}`;
           wrap.appendChild(note);
         }
         outBox.appendChild(wrap);
@@ -1753,10 +1831,7 @@ export class SolverHud {
     row.className = "tile-row";
 
     if (step.kind === "modify_set") {
-      const incoming = step.added.map((tr, i) => ({
-        tr,
-        producer: producers[i] ?? null,
-      }));
+      const incoming = step.added.map((tr, i) => ({ tr, idx: i }));
       for (const tile of step.after.tiles) {
         const matchIdx = incoming.findIndex(
           (item) =>
@@ -1764,11 +1839,10 @@ export class SolverHud {
             (item.tr.tile.kind === "joker" && tile.kind === "joker"),
         );
         if (matchIdx >= 0) {
-          const [{ tr, producer }] = incoming.splice(matchIdx, 1);
+          const [{ tr, idx: trIdx }] = incoming.splice(matchIdx, 1);
           const isParked =
             tr.from.kind === "table_set" &&
-            producer !== null &&
-            this.completedSteps.has(producer);
+            isTransferFromParked(idx, trIdx, this.provenance, this.completedSteps);
           const origin =
             tr.from.kind === "rack"
               ? "rack"
@@ -1788,11 +1862,9 @@ export class SolverHud {
       }
     } else {
       step.transfers.forEach((tr, i) => {
-        const producer = producers[i] ?? null;
         const isParked =
           tr.from.kind === "table_set" &&
-          producer !== null &&
-          this.completedSteps.has(producer);
+          isTransferFromParked(idx, i, this.provenance, this.completedSteps);
         const origin =
           tr.from.kind === "rack"
             ? "rack"
@@ -1844,8 +1916,14 @@ export class SolverHud {
       tag.textContent = letter;
       left.append(lbl, tag);
 
+      const pendingOut = getPendingRemovals(
+        idx,
+        step.removed,
+        this.provenance,
+        this.completedSteps,
+      ).filter((r) => r.reason === "park");
       const outPart =
-        step.removed.length > 0 ? `out ${step.removed.length} · ` : "";
+        pendingOut.length > 0 ? `park ${pendingOut.length} · ` : "";
       right.textContent = `${outPart}+${step.added.length} tile${step.added.length === 1 ? "" : "s"}`;
     } else {
       const tag = document.createElement("span");
@@ -1875,16 +1953,18 @@ export class SolverHud {
 
   private describeStepAction(
     step: MoveStep,
+    stepIdx: number,
     touchedLabels: Map<number, string>,
-    producers: (number | null)[],
-    removedTargets: (number | null)[],
+    pendingRemovals: ReturnType<typeof getPendingRemovals>,
   ): string {
     const fmtSource = (
       from: { kind: "rack" } | { kind: "table_set"; set_idx: number },
-      producer: number | null,
+      trIdx: number,
     ): string => {
       if (from.kind === "rack") return "Rack";
-      if (producer !== null && this.completedSteps.has(producer)) {
+      if (
+        isTransferFromParked(stepIdx, trIdx, this.provenance, this.completedSteps)
+      ) {
         return "parked felt";
       }
       return `set ${touchedLabels.get(from.set_idx) ?? "?"}`;
@@ -1898,28 +1978,28 @@ export class SolverHud {
             tr.tile.kind === "joker"
               ? "Joker"
               : `${tr.tile.value} ${tileColorName(tr.tile)}`;
-          return `${tileTxt} from ${fmtSource(tr.from, producers[i] ?? null)}`;
+          return `${tileTxt} from ${fmtSource(tr.from, i)}`;
         })
         .join(", ");
-      if (step.removed.length > 0) {
+      const parkRemovals = pendingRemovals.filter((r) => r.reason === "park");
+      if (parkRemovals.length > 0) {
         const destNums = Array.from(
           new Set(
-            removedTargets
+            parkRemovals
+              .map((r) => r.targetStepIdx)
               .filter((n): n is number => n !== null)
               .map((n) => `Step ${n + 1}`),
           ),
         );
         const parkPhrase =
           destNums.length > 0 ? ` (park for ${destNums.join("/")})` : "";
-        return `Pull out highlighted tile${step.removed.length === 1 ? "" : "s"}${parkPhrase}, then add ${addDesc} to set ${dst}.`;
+        return `Pull out highlighted tile${parkRemovals.length === 1 ? "" : "s"}${parkPhrase}, then add ${addDesc} to set ${dst}.`;
       }
       return `Add ${addDesc} to set ${dst}.`;
     }
 
     const sources = Array.from(
-      new Set(
-        step.transfers.map((tr, i) => fmtSource(tr.from, producers[i] ?? null)),
-      ),
+      new Set(step.transfers.map((tr, i) => fmtSource(tr.from, i))),
     );
     return `Place this new set in the green felt zone using tiles from ${sources.join(", ")}.`;
   }
@@ -2069,13 +2149,48 @@ export class SolverHud {
       rackGroup.appendChild(rackRow);
       panel.appendChild(rackGroup);
 
+      // Count all tiles across draft table + rack to flag deck overflows (>2 copies)
+      const tileCounts = new Map<string, number>();
+      let jokerCount = 0;
+      for (const t of [...this.draftTable.flat(), ...this.draftRack]) {
+        if (t.kind === "joker") {
+          jokerCount++;
+        } else {
+          const code = tileCode(t);
+          tileCounts.set(code, (tileCounts.get(code) ?? 0) + 1);
+        }
+      }
+      const isFlaggedTableSet = (set: Tile[], setIdx: number): boolean => {
+        if (set.length > 0 && !isValidTileSet(set)) return true;
+        if (
+          set.some((t) =>
+            t.kind === "joker"
+              ? jokerCount > 2
+              : (tileCounts.get(tileCode(t)) ?? 0) > 2,
+          )
+        ) {
+          return true;
+        }
+        const origSet = this.lastAnalysis?.detection.table_sets[setIdx];
+        if (origSet && origSet.tiles.some((dt) => dt.confidence < 0.75)) {
+          return true;
+        }
+        return false;
+      };
+      const flaggedCount = this.draftTable.filter((s, idx) =>
+        isFlaggedTableSet(s, idx),
+      ).length;
+
       // Collapsible Table Sets visual editor
       const tableToggle = document.createElement("button");
       tableToggle.type = "button";
-      tableToggle.className = "mini-btn";
+      tableToggle.className =
+        flaggedCount > 0 ? "mini-btn active" : "mini-btn";
+      const flagSuffix =
+        flaggedCount > 0 ? ` · ${flaggedCount} to check` : "";
       tableToggle.textContent = this.showTableInVisual
-        ? `Hide Table Sets (${this.draftTable.length})`
-        : `Edit Table Sets (${this.draftTable.length})`;
+        ? `Hide Table Sets (${this.draftTable.length}${flagSuffix})`
+        : `Edit Table Sets (${this.draftTable.length}${flagSuffix})`;
       tableToggle.addEventListener("click", () => {
         this.showTableInVisual = !this.showTableInVisual;
         this.renderBody();
@@ -2086,8 +2201,17 @@ export class SolverHud {
         const tableGroup = document.createElement("div");
         tableGroup.className = "visual-group";
         this.draftTable.forEach((set, setIdx) => {
+          const flagged = isFlaggedTableSet(set, setIdx);
           const sRow = document.createElement("div");
-          sRow.className = "visual-set-row";
+          sRow.className = flagged
+            ? "visual-set-row flagged"
+            : "visual-set-row";
+          if (flagged) {
+            const badge = document.createElement("span");
+            badge.className = "set-flag-badge";
+            badge.textContent = !isValidTileSet(set) ? "Invalid" : "Check";
+            sRow.appendChild(badge);
+          }
           set.forEach((tile, tileIdx) => {
             const isSel =
               this.editorSelection?.zone === "table" &&
@@ -2122,6 +2246,23 @@ export class SolverHud {
           sRow.appendChild(addBtn);
           tableGroup.appendChild(sRow);
         });
+
+        const addSetBtn = document.createElement("button");
+        addSetBtn.type = "button";
+        addSetBtn.className = "mini-btn";
+        addSetBtn.textContent = "+ Add Table Set";
+        addSetBtn.addEventListener("click", () => {
+          const newSetIdx = this.draftTable.length;
+          const nextTile: Tile = {
+            kind: "number",
+            color: this.pickerColor,
+            value: 7,
+          };
+          this.draftTable.push([nextTile]);
+          this.syncDraftTextFromTiles();
+          this.selectEditorTile("table", newSetIdx, 0, nextTile);
+        });
+        tableGroup.appendChild(addSetBtn);
         panel.appendChild(tableGroup);
       }
 

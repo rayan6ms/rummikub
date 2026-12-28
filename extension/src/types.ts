@@ -31,6 +31,8 @@ export interface DetectedSet {
 export interface TurnState {
   in_match: boolean;
   is_my_turn: boolean;
+  is_low_time?: boolean;
+  opponent_turn?: boolean;
 }
 
 export interface BoardDetection {
@@ -207,4 +209,37 @@ export function setLetter(index: number): string {
     return String.fromCharCode(65 + index);
   }
   return `S${index + 1}`;
+}
+
+/** Client-side check for whether a detected/edited set obeys Rummikub group/run rules. */
+export function isValidTileSet(tiles: readonly Tile[]): boolean {
+  if (tiles.length < 3 || tiles.length > 13) return false;
+
+  const numbers = tiles.filter(
+    (t): t is Extract<Tile, { kind: "number" }> => t.kind === "number",
+  );
+  const jokers = tiles.length - numbers.length;
+  if (numbers.length === 0) return tiles.length <= 4;
+
+  // Check group: 3-4 tiles, same number, distinct colors
+  if (tiles.length <= 4) {
+    const val = numbers[0].value;
+    if (numbers.every((t) => t.value === val)) {
+      const colors = new Set(numbers.map((t) => t.color));
+      if (colors.size === numbers.length) return true;
+    }
+  }
+
+  // Check run: same color, strictly increasing values within 1..13 fillable by jokers
+  const color = numbers[0].color;
+  if (!numbers.every((t) => t.color === color)) return false;
+  const vals = numbers.map((t) => t.value).sort((a, b) => a - b);
+  for (let i = 1; i < vals.length; i++) {
+    if (vals[i] === vals[i - 1]) return false;
+  }
+  const span = vals[vals.length - 1] - vals[0] + 1;
+  const gaps = span - vals.length;
+  if (gaps > jokers) return false;
+  // Total run length must fit inside 1..13
+  return tiles.length <= 13;
 }

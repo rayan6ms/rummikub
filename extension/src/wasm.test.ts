@@ -7,9 +7,15 @@ import initWasm, {
   detect_only,
   recommend_only,
 } from "./wasm-pkg/rummikub_wasm.js";
-import { buildPlanProvenance, getActiveParkedTiles } from "./step-tracker";
-import { parseTileCode, tileCode } from "./types";
-import type { BoardDetection, StrategicAdvice, TurnState } from "./types";
+import {
+  buildPlanProvenance,
+  getActiveParkedTiles,
+  getPendingRemovals,
+  isForwardPark,
+  shouldStartInSpotlight,
+} from "./step-tracker";
+import { isValidTileSet, parseTileCode, tileCode } from "./types";
+import type { BoardDetection, MovePlan, StrategicAdvice, TurnState } from "./types";
 
 const wasmBytes = readFileSync(
   resolve(import.meta.dir, "../dist/wasm/rummikub_wasm_bg.wasm"),
@@ -79,6 +85,8 @@ describe("rummikub WASM strategy + vision bindings", () => {
     const turn = check_turn_state(rgba, width, height) as TurnState;
     expect(turn.in_match).toBe(true);
     expect(turn.is_my_turn).toBe(true);
+    expect(turn.is_low_time).toBe(false);
+    expect(turn.opponent_turn).toBe(false);
 
     const t0 = performance.now();
     const det = detect_only(rgba, width, height) as BoardDetection;
@@ -105,17 +113,86 @@ describe("rummikub WASM strategy + vision bindings", () => {
     expect(full.advice.plans[0].solution.tiles_played).toBe(3);
     expect(full.advice.plans[0].move_plan.steps.length).toBeGreaterThanOrEqual(5);
 
-    const prov = buildPlanProvenance(full.advice.plans[0].move_plan);
+    // Topological ordering eliminates ALL temporary felt parking on game.png!
+    const winPlan = full.advice.plans[0];
+    const prov = buildPlanProvenance(winPlan.move_plan);
     expect(prov.outgoing.length).toBeGreaterThan(0);
-    const firstOutStep = prov.outgoing[0].fromStepIdx;
-    const parkedAfterFirstOut = getActiveParkedTiles(
-      prov,
-      new Set([firstOutStep]),
-    );
-    expect(parkedAfterFirstOut.length).toBeGreaterThan(0);
-    expect(parkedAfterFirstOut[0].toStepIdx).not.toBeNull();
+    expect(prov.outgoing.every((item) => !isForwardPark(item))).toBe(true);
+
+    // Walking sequentially through all steps should never leave a parked tile on felt
+    const completed = new Set<number>();
+    winPlan.move_plan.steps.forEach((step, idx) => {
+      if (step.kind === "modify_set") {
+        expect(
+          getPendingRemovals(idx, step.removed, prov, completed).length,
+        ).toBe(0);
+      }
+      completed.add(idx);
+      expect(getActiveParkedTiles(prov, completed).length).toBe(0);
+    });
+    expect(shouldStartInSpotlight(winPlan)).toBe(true);
     console.log(
-      `WASM E2E on game.png (${width}x${height}): vision=${visMs.toFixed(1)}ms, full=${totalMs.toFixed(1)}ms, steps=${full.advice.plans[0].move_plan.steps.length}, drags=${full.advice.plans[0].move_plan.total_drags}`,
+      `WASM E2E on game.png (${width}x${height}): vision=${visMs.toFixed(1)}ms, full=${totalMs.toFixed(1)}ms, steps=${winPlan.move_plan.steps.length}, drags=${winPlan.move_plan.total_drags}`,
     );
+  });
+
+  it("keeps simple <=3-drag pure-rack turns in Overview and validates client-side sets", () => {
+    const tableSets = [
+      ["5_R", "6_R", "7_R"].map((s) => parseTileCode(s)!),
+      ["10_K", "10_B", "10_Y"].map((s) => parseTileCode(s)!),
+    ];
+    const rack = ["8_R", "10_R", "1_K"].map((s) => parseTileCode(s)!);
+    const advice = recommend_only(tableSets, rack, "smart") as StrategicAdvice;
+    expect(advice.playable).toBe(true);
+    expect(advice.plans[0].move_plan.steps.length).toBe(2);
+    expect(advice.plans[0].move_plan.total_drags).toBe(2);
+    expect(shouldStartInSpotlight(advice.plans[0])).toBe(false);
+
+    expect(isValidTileSet(["5_R", "6_R", "7_R"].map((s) => parseTileCode(s)!))).toBe(true);
+    expect(isValidTileSet(["5_R", "0_K", "7_R"].map((s) => parseTileCode(s)!))).toBe(true);
+    expect(isValidTileSet(["5_R", "5_B", "5_K"].map((s) => parseTileCode(s)!))).toBe(true);
+    expect(isValidTileSet(["5_R", "5_R", "5_K"].map((s) => parseTileCode(s)!))).toBe(false);
+    expect(isValidTileSet(["5_R", "6_R"].map((s) => parseTileCode(s)!))).toBe(false);
+  });
+
+  it("tracks genuinely parked tiles when a cycle forces forward parking", () => {
+    const t4R = parseTileCode("4_R")!;
+    const t5R = parseTileCode("5_R")!;
+    const t6R = parseTileCode("6_R")!;
+    const t6B = parseTileCode("6_B")!;
+    const t6Y = parseTileCode("6_Y")!;
+    const tJ = parseTileCode("0_K")!;
+    const cyclicPlan: MovePlan = {
+      dissolved_sets: [],
+      total_drags: 3,
+      steps: [
+        {
+          kind: "modify_set",
+          anchor_set_idx: 0,
+          before: [t4R, t5R, t6R],
+          after: { kind: "run", color: "Red", start: 4, tiles: [t4R, t5R, tJ] },
+          kept: [t4R, t5R],
+          removed: [t6R],
+          added: [{ tile: tJ, from: { kind: "table_set", set_idx: 1 } }],
+        },
+        {
+          kind: "modify_set",
+          anchor_set_idx: 1,
+          before: [t6B, t6Y, tJ],
+          after: { kind: "group", value: 6, tiles: [t6B, t6Y, t6R] },
+          kept: [t6B, t6Y],
+          removed: [tJ],
+          added: [{ tile: t6R, from: { kind: "table_set", set_idx: 0 } }],
+        },
+      ],
+    };
+    const prov = buildPlanProvenance(cyclicPlan);
+    // Step 0 removes 6_R for Step 1 (forward park!)
+    expect(getPendingRemovals(0, [t6R], prov, new Set()).length).toBe(1);
+    const parked = getActiveParkedTiles(prov, new Set([0]));
+    expect(parked.length).toBe(1);
+    expect(tileCode(parked[0].tile)).toBe("6_R");
+    // Step 1's removed Joker was already pulled in Step 0, so zero pending removals!
+    expect(getPendingRemovals(1, [tJ], prov, new Set([0])).length).toBe(0);
   });
 });

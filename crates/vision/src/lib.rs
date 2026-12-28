@@ -161,6 +161,24 @@ mod tests {
         let active = detect_turn_state(orig.as_raw(), w, h);
         assert!(active.in_match);
         assert!(active.is_my_turn);
+        assert!(!active.is_low_time);
+        assert!(!active.opponent_turn);
+
+        // Simulate low-time red ring: repaint bottom-left green ring pixels vivid red
+        let mut low_time = orig.clone();
+        for y in (h * 72 / 100)..(h * 97 / 100) {
+            for x in 0..(w * 14 / 100) {
+                let p = low_time.get_pixel_mut(x, y);
+                if p[1] >= 140 && p[1] as i32 - p[0] as i32 >= 35 {
+                    *p = image::Rgba([235, 35, 35, 255]);
+                }
+            }
+        }
+        let low_state = detect_turn_state(low_time.as_raw(), w, h);
+        assert!(low_state.in_match);
+        assert!(!low_state.is_my_turn);
+        assert!(low_state.is_low_time);
+        assert!(!low_state.opponent_turn);
 
         // Paint out bottom-left green turn ring -> still in_match, no longer my turn
         let mut opponent_turn = orig.clone();
@@ -175,12 +193,27 @@ mod tests {
         let inactive = detect_turn_state(opponent_turn.as_raw(), w, h);
         assert!(inactive.in_match);
         assert!(!inactive.is_my_turn);
+        assert!(!inactive.is_low_time);
+        assert!(!inactive.opponent_turn);
+
+        // Light up green ring around top-left opponent avatar -> opponent_turn == true
+        for y in (h * 6 / 100)..(h * 20 / 100) {
+            for x in (w * 2 / 100)..(w * 4 / 100) {
+                opponent_turn.put_pixel(x, y, image::Rgba([34, 210, 60, 255]));
+            }
+        }
+        let opp_state = detect_turn_state(opponent_turn.as_raw(), w, h);
+        assert!(opp_state.in_match);
+        assert!(!opp_state.is_my_turn);
+        assert!(opp_state.opponent_turn);
 
         // Solid dark blue menu screen -> not in match
         let lobby = vec![15u8; (w * h * 4) as usize];
         let menu = detect_turn_state(&lobby, w, h);
         assert!(!menu.in_match);
         assert!(!menu.is_my_turn);
+        assert!(!menu.is_low_time);
+        assert!(!menu.opponent_turn);
     }
 
     #[test]
