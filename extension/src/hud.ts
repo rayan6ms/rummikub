@@ -1,9 +1,12 @@
 import {
   buildPlanProvenance,
+  COMPACT_BREAKPOINT,
   DOCK_GAP,
   DOCK_W,
+  DOCK_W_COMPACT,
   EDGE_PAD,
   getActiveParkedTiles,
+  getDockWidth,
   getPendingRemovals,
   isTransferFromParked,
   shouldStartInSpotlight,
@@ -112,31 +115,43 @@ textarea:focus-visible {
   overflow: hidden;
   user-select: none;
 }
+@media (max-width: ${COMPACT_BREAKPOINT}px) {
+  .dock {
+    width: ${DOCK_W_COMPACT}px;
+  }
+}
 .dock.collapsed {
   width: auto;
   border-radius: 999px;
+}
+
+.header {
+  display: flex;
+  flex-direction: column;
+  background: #13233b;
+  border-bottom: 1px solid rgba(235, 226, 208, 0.12);
+}
+.dock.collapsed .header {
+  border-bottom: none;
 }
 
 .topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 5px;
-  padding: 6px 7px;
-  background: #13233b;
-  border-bottom: 1px solid rgba(235, 226, 208, 0.12);
+  gap: 6px;
+  padding: 7px 8px 6px;
   cursor: grab;
 }
 .topbar:active { cursor: grabbing; }
 .dock.collapsed .topbar {
-  border-bottom: none;
   padding: 6px 8px;
 }
 
 .top-left {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 6px;
   min-width: 0;
 }
 .drag-grip {
@@ -148,25 +163,31 @@ textarea:focus-visible {
 }
 .dock.collapsed .drag-grip { display: none; }
 
+.mode-bar {
+  padding: 0 8px 7px;
+}
+.dock.collapsed .mode-bar { display: none; }
+
 .mode-seg {
-  display: inline-flex;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
   align-items: center;
   background: #091220;
   border: 1px solid rgba(235, 226, 208, 0.14);
   border-radius: 8px;
   padding: 2px;
-  gap: 1px;
+  gap: 2px;
+  width: 100%;
   height: 28px;
 }
-.dock.collapsed .mode-seg { display: none; }
 .mode-btn {
   border: none;
   background: transparent;
   color: #a8bbd3;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   height: 24px;
-  padding: 0 5px;
+  padding: 0 6px;
   border-radius: 6px;
   cursor: pointer;
   display: inline-flex;
@@ -183,14 +204,14 @@ textarea:focus-visible {
 .top-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   flex-shrink: 0;
 }
 .solve-btn {
   border: none;
   border-radius: 8px;
   height: 28px;
-  padding: 0 7px;
+  padding: 0 10px;
   background: #ece1cb;
   color: #0d192b;
   font-size: 12px;
@@ -198,7 +219,7 @@ textarea:focus-visible {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   white-space: nowrap;
 }
 .solve-btn:hover { background: #f8f1e3; }
@@ -250,11 +271,11 @@ textarea:focus-visible {
 }
 
 .body {
-  padding: 10px;
+  padding: 9px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   scrollbar-width: thin;
   scrollbar-color: rgba(235, 226, 208, 0.28) transparent;
 }
@@ -486,6 +507,95 @@ textarea:focus-visible {
   gap: 6px;
 }
 
+/* Single-row clickable step progress strip */
+.step-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.step-pill {
+  position: relative;
+  flex: 1 0 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 4px;
+  border-radius: 7px;
+  border: 1px solid rgba(235, 226, 208, 0.14);
+  background: #13233b;
+  color: #d6e2f0;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.step-pill:hover {
+  background: #1c3252;
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.step-pill.active {
+  background: #f59e0b;
+  border-color: #f59e0b;
+  color: #0d192b;
+}
+.step-pill.done {
+  background: #123322;
+  border-color: rgba(34, 197, 94, 0.48);
+  color: #86efac;
+}
+.step-pill.kind-new:not(.active):not(.done)::after,
+.step-pill.kind-edit:not(.active):not(.done)::after {
+  content: "";
+  position: absolute;
+  bottom: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+}
+.step-pill.kind-new:not(.active):not(.done)::after {
+  background: #22c55e;
+}
+.step-pill.kind-edit:not(.active):not(.done)::after {
+  background: #f59e0b;
+}
+
+/* Subtle 1-line "Up next" peek */
+.next-peek {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(235, 226, 208, 0.10);
+  background: #0f1e33;
+  color: #b7c8de;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  font-family: inherit;
+}
+.next-peek:hover {
+  background: #152842;
+  color: #e6dfd0;
+  border-color: rgba(245, 158, 11, 0.35);
+}
+.next-peek-label {
+  color: #93a9c4;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.next-peek-val {
+  color: #dce7f5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Active step hero card */
 .step-card-active {
   display: flex;
@@ -648,8 +758,8 @@ textarea:focus-visible {
 }
 .tile-chip {
   position: relative;
-  min-width: 28px;
-  height: 34px;
+  min-width: 30px;
+  height: 36px;
   padding: 0 5px;
   border-radius: 5px;
   background: linear-gradient(180deg, #f7f3ea 0%, #ebe4d5 100%);
@@ -658,7 +768,7 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 900;
   line-height: 1;
 }
@@ -905,16 +1015,15 @@ textarea:focus-visible {
 .num-pick-btn:hover { background: #1e3554; }
 
 .footer {
-  padding: 7px 10px;
+  padding: 5px 10px;
   background: #0a1423;
   border-top: 1px solid rgba(235, 226, 208, 0.10);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 11px;
-  color: #b7c8de;
-  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  font-size: 11.5px;
+  color: #a8bbd3;
 }
 .footer-item {
   display: inline-flex;
@@ -983,7 +1092,10 @@ export class SolverHud {
     this.dock.setAttribute("aria-label", "Rummikub Tactical Co-Pilot");
     this.shadow.appendChild(this.dock);
 
-    // Top bar
+    // Two-tier compact header: topbar (Solve + tools) & full-width mode strip
+    const header = document.createElement("div");
+    header.className = "header";
+
     const topbar = document.createElement("div");
     topbar.className = "topbar";
     topbar.title = "Drag to move · Double-click to snap back beside board";
@@ -995,39 +1107,6 @@ export class SolverHud {
     grip.className = "drag-grip";
     grip.innerHTML = ICON_GRIP;
 
-    const modeSeg = document.createElement("div");
-    modeSeg.className = "mode-seg";
-    modeSeg.setAttribute("role", "group");
-    modeSeg.setAttribute("aria-label", "Game strategy mode");
-
-    const modes: [GameMode, string, string][] = [
-      ["initial_meld", "30pt", "Opening turn — 30-point initial meld from rack"],
-      ["smart", "Normal", "Balanced play — holds Jokers unless decisive"],
-      ["endgame", "Endgame", "Opponent low — dump high points & Jokers now"],
-    ];
-    for (const [m, label, title] of modes) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = m === this.mode ? "mode-btn active" : "mode-btn";
-      btn.textContent = label;
-      btn.title = title;
-      btn.setAttribute("aria-pressed", String(m === this.mode));
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        if (this.mode === m) return;
-        this.mode = m;
-        this.syncModeButtons();
-        this.callbacks.onModeChange(m);
-      });
-      this.modeBtns.set(m, btn);
-      modeSeg.appendChild(btn);
-    }
-
-    topLeft.append(grip, modeSeg);
-
-    const actions = document.createElement("div");
-    actions.className = "top-actions";
-
     this.solveBtn = document.createElement("button");
     this.solveBtn.type = "button";
     this.solveBtn.className = "solve-btn";
@@ -1037,6 +1116,11 @@ export class SolverHud {
       this.setCollapsed(false);
       this.callbacks.onSolve();
     });
+
+    topLeft.append(grip, this.solveBtn);
+
+    const actions = document.createElement("div");
+    actions.className = "top-actions";
 
     this.settingsBtn = document.createElement("button");
     this.settingsBtn.type = "button";
@@ -1070,9 +1154,43 @@ export class SolverHud {
       this.setCollapsed(!this.dock.classList.contains("collapsed"));
     });
 
-    actions.append(this.solveBtn, this.settingsBtn, this.collapseBtn);
+    actions.append(this.settingsBtn, this.collapseBtn);
     topbar.append(topLeft, actions);
-    this.dock.appendChild(topbar);
+
+    const modeBar = document.createElement("div");
+    modeBar.className = "mode-bar";
+
+    const modeSeg = document.createElement("div");
+    modeSeg.className = "mode-seg";
+    modeSeg.setAttribute("role", "group");
+    modeSeg.setAttribute("aria-label", "Game strategy mode");
+
+    const modes: [GameMode, string, string][] = [
+      ["initial_meld", "30pt", "Opening turn — 30-point initial meld from rack"],
+      ["smart", "Normal", "Balanced play — holds Jokers unless decisive"],
+      ["endgame", "Endgame", "Opponent low — dump high points & Jokers now"],
+    ];
+    for (const [m, label, title] of modes) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = m === this.mode ? "mode-btn active" : "mode-btn";
+      btn.textContent = label;
+      btn.title = title;
+      btn.setAttribute("aria-pressed", String(m === this.mode));
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (this.mode === m) return;
+        this.mode = m;
+        this.syncModeButtons();
+        this.callbacks.onModeChange(m);
+      });
+      this.modeBtns.set(m, btn);
+      modeSeg.appendChild(btn);
+    }
+
+    modeBar.appendChild(modeSeg);
+    header.append(topbar, modeBar);
+    this.dock.appendChild(header);
     this.enableDrag(topbar);
 
     this.body = document.createElement("div");
@@ -1082,9 +1200,7 @@ export class SolverHud {
     this.footer = document.createElement("div");
     this.footer.className = "footer";
     this.footer.innerHTML = `
-      <span class="footer-item"><span class="kbd-dark">Space</span> Next</span>
       <span class="footer-item"><span class="kbd-dark">A</span> Back</span>
-      <span class="footer-item"><span class="kbd-dark">S</span> Scan</span>
       <span class="footer-item"><span class="kbd-dark">Esc</span> Clear</span>
     `;
     this.dock.appendChild(this.footer);
@@ -1180,26 +1296,27 @@ export class SolverHud {
     return false;
   }
 
-  /** Position cleanly beside the game canvas using shared layout constants. */
+  /** Position cleanly beside the game canvas using shared responsive layout constants. */
   positionNearCanvas(canvas: HTMLCanvasElement): void {
     if (this.userDragged) return;
     const rect = canvas.getBoundingClientRect();
+    const dockW = getDockWidth(window.innerWidth);
     const rightSpace = window.innerWidth - rect.right;
     const leftSpace = rect.left;
-    const dockH = this.dock.offsetHeight || 360;
+    const dockH = this.dock.offsetHeight || 320;
     const maxTop = Math.max(EDGE_PAD, window.innerHeight - dockH - EDGE_PAD);
     const alignedTop = Math.max(EDGE_PAD, Math.min(maxTop, Math.round(rect.top)));
 
-    if (rightSpace >= DOCK_W + DOCK_GAP + EDGE_PAD - 2) {
+    if (rightSpace >= dockW + DOCK_GAP + EDGE_PAD - 2) {
       const left = Math.min(
-        window.innerWidth - DOCK_W - EDGE_PAD,
+        window.innerWidth - dockW - EDGE_PAD,
         Math.round(rect.right + DOCK_GAP),
       );
       this.dock.style.left = `${left}px`;
       this.dock.style.top = `${alignedTop}px`;
       this.dock.style.right = "auto";
-    } else if (leftSpace >= DOCK_W + DOCK_GAP + EDGE_PAD - 2) {
-      const left = Math.max(EDGE_PAD, Math.round(rect.left - DOCK_W - DOCK_GAP));
+    } else if (leftSpace >= dockW + DOCK_GAP + EDGE_PAD - 2) {
+      const left = Math.max(EDGE_PAD, Math.round(rect.left - dockW - DOCK_GAP));
       this.dock.style.left = `${left}px`;
       this.dock.style.top = `${alignedTop}px`;
       this.dock.style.right = "auto";
@@ -1513,17 +1630,10 @@ export class SolverHud {
         this.selectedPlanIdx === 0
           ? advice.headline
           : formatSecondaryHeadline(plan);
-      const hasQuickBackup =
-        this.selectedPlanIdx === 0 &&
-        plan.move_plan.total_drags >= 8 &&
-        advice.plans.some((p) => p.kind === "quick_play");
-      const baseSub =
+      const subText =
         this.selectedPlanIdx === 0
           ? advice.tip
           : `${plan.reason} · ${plan.move_plan.total_drags} drag${plan.move_plan.total_drags === 1 ? "" : "s"} · ${plan.rack_after.deadwood_points} pts left`;
-      const subText = hasQuickBackup
-        ? `${baseSub} · Quick backup available if low on time`
-        : baseSub;
       verdict.innerHTML = `<div class="verdict-title">${escapeHtml(titleText)}</div><div class="verdict-sub">${escapeHtml(subText)}</div>`;
       this.body.appendChild(verdict);
     }
@@ -1678,34 +1788,36 @@ export class SolverHud {
       }
     }
 
-    // 5. Visual-first Step Co-Pilot list:
-    //    - Active step (or single-step plan) expands into the Hero Card
-    //    - All other steps collapse into slim 1-line clickable summary buttons
-    if (steps.length > 0) {
-      const list = document.createElement("div");
-      list.className = "steps-list";
-      let activeCardEl: HTMLElement | null = null;
+    // 5. Compact single-row step progress strip + focused active step card:
+    //    - In Spotlight mode: compact clickable pill strip + ONLY the active step + 1-line "Next" peek
+    //    - In Overview ("All") mode: concise roadmap rows with actual tile targets
+    if (steps.length > 1) {
+      this.body.appendChild(this.buildStepProgressStrip(steps, touchedLabels));
+    }
 
-      steps.forEach((step, idx) => {
-        const isExpanded =
-          !this.allDone &&
-          (this.activeStepIdx === idx || steps.length === 1);
-        if (isExpanded) {
-          const card = this.buildActiveStepCard(step, idx, touchedLabels);
-          activeCardEl = card;
-          list.appendChild(card);
-        } else {
-          list.appendChild(this.buildCollapsedStepRow(step, idx, touchedLabels));
+    if (steps.length > 0 && !this.allDone) {
+      if (steps.length === 1) {
+        this.body.appendChild(
+          this.buildActiveStepCard(steps[0], 0, touchedLabels),
+        );
+      } else if (this.activeStepIdx !== null && steps[this.activeStepIdx]) {
+        const curIdx = this.activeStepIdx;
+        this.body.appendChild(
+          this.buildActiveStepCard(steps[curIdx], curIdx, touchedLabels),
+        );
+        if (curIdx + 1 < steps.length) {
+          this.body.appendChild(
+            this.buildNextStepPeek(steps[curIdx + 1], curIdx + 1, touchedLabels),
+          );
         }
-      });
-
-      this.body.appendChild(list);
-
-      if (activeCardEl) {
-        const elToScroll = activeCardEl as HTMLElement;
-        requestAnimationFrame(() => {
-          elToScroll.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } else {
+        // Overview ("All") mode: show compact roadmap rows
+        const list = document.createElement("div");
+        list.className = "steps-list";
+        steps.forEach((step, idx) => {
+          list.appendChild(this.buildCollapsedStepRow(step, idx, touchedLabels));
         });
+        this.body.appendChild(list);
       }
     }
   }
@@ -1783,21 +1895,10 @@ export class SolverHud {
     } else {
       head.innerHTML = `
         <span class="step-num"><span class="num-circle">${idx + 1}</span> <span class="set-tag new">New</span></span>
-        <span class="step-meta">${step.transfers.length} tiles on open felt</span>
+        <span class="step-meta">Green zone</span>
       `;
     }
     card.appendChild(head);
-
-    // Plain-English 1-line action summary
-    const actionLine = document.createElement("div");
-    actionLine.className = "step-action-copy";
-    actionLine.textContent = this.describeStepAction(
-      step,
-      idx,
-      touchedLabels,
-      pendingRemovals,
-    );
-    card.appendChild(actionLine);
 
     // Only show Pull Out chips for tiles that have NOT already been moved in an earlier step
     if (pendingRemovals.length > 0) {
@@ -1885,6 +1986,64 @@ export class SolverHud {
     return card;
   }
 
+  private buildStepProgressStrip(
+    steps: MoveStep[],
+    touchedLabels: Map<number, string>,
+  ): HTMLDivElement {
+    const strip = document.createElement("div");
+    strip.className = "step-strip";
+    strip.setAttribute("role", "group");
+    strip.setAttribute("aria-label", "Step progress");
+
+    steps.forEach((step, idx) => {
+      const isActive = !this.allDone && this.activeStepIdx === idx;
+      const isDone = this.completedSteps.has(idx);
+      const kindClass = step.kind === "create_set" ? "kind-new" : "kind-edit";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `step-pill ${kindClass}${isActive ? " active" : isDone ? " done" : ""}`;
+      btn.innerHTML = isDone && !isActive ? ICON_CHECK : String(idx + 1);
+      const desc = summarizeStepShort(step, touchedLabels);
+      btn.title = `Step ${idx + 1}: ${desc}${isDone ? " (done)" : ""}`;
+      btn.setAttribute(
+        "aria-label",
+        `Step ${idx + 1}${isDone ? " completed" : ""}: ${desc}`,
+      );
+      if (isActive) {
+        btn.setAttribute("aria-current", "step");
+      }
+      btn.addEventListener("click", () => {
+        this.allDone = false;
+        this.activeStepIdx = idx;
+        this.callbacks.onStepStateChange(idx, this.completedSteps, false);
+        this.renderBody();
+      });
+      strip.appendChild(btn);
+    });
+
+    return strip;
+  }
+
+  private buildNextStepPeek(
+    nextStep: MoveStep,
+    nextIdx: number,
+    touchedLabels: Map<number, string>,
+  ): HTMLButtonElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "next-peek";
+    const desc = summarizeStepShort(nextStep, touchedLabels);
+    btn.innerHTML = `<span class="next-peek-label">Up next (${nextIdx + 1})</span><span class="next-peek-val">${escapeHtml(desc)}</span>`;
+    btn.title = `Jump to Step ${nextIdx + 1}: ${desc}`;
+    btn.addEventListener("click", () => {
+      this.allDone = false;
+      this.activeStepIdx = nextIdx;
+      this.callbacks.onStepStateChange(nextIdx, this.completedSteps, false);
+      this.renderBody();
+    });
+    return btn;
+  }
+
   private buildCollapsedStepRow(
     step: MoveStep,
     idx: number,
@@ -1916,15 +2075,14 @@ export class SolverHud {
       tag.textContent = letter;
       left.append(lbl, tag);
 
-      const pendingOut = getPendingRemovals(
-        idx,
-        step.removed,
-        this.provenance,
-        this.completedSteps,
-      ).filter((r) => r.reason === "park");
-      const outPart =
-        pendingOut.length > 0 ? `park ${pendingOut.length} · ` : "";
-      right.textContent = `${outPart}+${step.added.length} tile${step.added.length === 1 ? "" : "s"}`;
+      const addedTxt = step.added
+        .map((tr) =>
+          tr.tile.kind === "joker"
+            ? "+Joker"
+            : `+${tr.tile.value} ${tileColorName(tr.tile)}`,
+        )
+        .join(", ");
+      right.textContent = addedTxt;
     } else {
       const tag = document.createElement("span");
       tag.className = "set-tag new";
@@ -1949,59 +2107,6 @@ export class SolverHud {
 
     btn.append(left, right);
     return btn;
-  }
-
-  private describeStepAction(
-    step: MoveStep,
-    stepIdx: number,
-    touchedLabels: Map<number, string>,
-    pendingRemovals: ReturnType<typeof getPendingRemovals>,
-  ): string {
-    const fmtSource = (
-      from: { kind: "rack" } | { kind: "table_set"; set_idx: number },
-      trIdx: number,
-    ): string => {
-      if (from.kind === "rack") return "Rack";
-      if (
-        isTransferFromParked(stepIdx, trIdx, this.provenance, this.completedSteps)
-      ) {
-        return "parked felt";
-      }
-      return `set ${touchedLabels.get(from.set_idx) ?? "?"}`;
-    };
-
-    if (step.kind === "modify_set") {
-      const dst = touchedLabels.get(step.anchor_set_idx) ?? "?";
-      const addDesc = step.added
-        .map((tr, i) => {
-          const tileTxt =
-            tr.tile.kind === "joker"
-              ? "Joker"
-              : `${tr.tile.value} ${tileColorName(tr.tile)}`;
-          return `${tileTxt} from ${fmtSource(tr.from, i)}`;
-        })
-        .join(", ");
-      const parkRemovals = pendingRemovals.filter((r) => r.reason === "park");
-      if (parkRemovals.length > 0) {
-        const destNums = Array.from(
-          new Set(
-            parkRemovals
-              .map((r) => r.targetStepIdx)
-              .filter((n): n is number => n !== null)
-              .map((n) => `Step ${n + 1}`),
-          ),
-        );
-        const parkPhrase =
-          destNums.length > 0 ? ` (park for ${destNums.join("/")})` : "";
-        return `Pull out highlighted tile${parkRemovals.length === 1 ? "" : "s"}${parkPhrase}, then add ${addDesc} to set ${dst}.`;
-      }
-      return `Add ${addDesc} to set ${dst}.`;
-    }
-
-    const sources = Array.from(
-      new Set(step.transfers.map((tr, i) => fmtSource(tr.from, i))),
-    );
-    return `Place this new set in the green felt zone using tiles from ${sources.join(", ")}.`;
   }
 
   private buildSettingsDrawer(): HTMLDivElement {
@@ -2527,7 +2632,7 @@ export class SolverHud {
 
     handle.addEventListener("pointermove", (e) => {
       if (!dragging) return;
-      const dockW = this.dock.offsetWidth || DOCK_W;
+      const dockW = this.dock.offsetWidth || getDockWidth(window.innerWidth);
       const maxX = Math.max(8, window.innerWidth - dockW - 8);
       const x = Math.max(8, Math.min(maxX, e.clientX - offsetX));
       const y = Math.max(
@@ -2544,6 +2649,27 @@ export class SolverHud {
       handle.releasePointerCapture(e.pointerId);
     });
   }
+}
+
+function summarizeStepShort(
+  step: MoveStep,
+  touchedLabels: Map<number, string>,
+): string {
+  if (step.kind === "modify_set") {
+    const letter = touchedLabels.get(step.anchor_set_idx) ?? "?";
+    const added = step.added
+      .map((tr) =>
+        tr.tile.kind === "joker"
+          ? "+Joker"
+          : `+${tr.tile.value} ${tileColorName(tr.tile)}`,
+      )
+      .join(", ");
+    return `Edit ${letter} (${added})`;
+  }
+  const tiles = step.after.tiles
+    .map((t) => (t.kind === "joker" ? "Joker" : String(t.value)))
+    .join("–");
+  return `New ${tiles}`;
 }
 
 function formatSecondaryHeadline(plan: StrategyPlan): string {

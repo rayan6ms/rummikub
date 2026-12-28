@@ -7,7 +7,7 @@ import {
 } from "./engine";
 import { SolverHud } from "./hud";
 import { CanvasOverlay } from "./overlay";
-import { DOCK_NEEDED, EDGE_PAD } from "./step-tracker";
+import { EDGE_PAD, getDockNeeded } from "./step-tracker";
 import type { BoardDetection, GameMode, RunAnalysis, Tile } from "./types";
 
 export interface MountConfig {
@@ -151,24 +151,25 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     const unscaledRight = unscaledLeft + unscaledW;
     const rightSpace = window.innerWidth - unscaledRight;
     const combinedSpace = unscaledLeft + rightSpace;
+    const dockNeeded = getDockNeeded(window.innerWidth);
 
     let desiredScale = 1;
     let desiredDx = 0;
 
-    if (rightSpace >= DOCK_NEEDED) {
+    if (rightSpace >= dockNeeded) {
       desiredScale = 1;
       desiredDx = 0;
-    } else if (combinedSpace >= DOCK_NEEDED + EDGE_PAD) {
+    } else if (combinedSpace >= dockNeeded + EDGE_PAD) {
       // Shift left into unused margin with zero scaling
       desiredScale = 1;
-      const neededShift = Math.ceil(DOCK_NEEDED - rightSpace);
+      const neededShift = Math.ceil(dockNeeded - rightSpace);
       const maxShift = Math.max(0, unscaledLeft - EDGE_PAD);
       desiredDx = -Math.min(maxShift, neededShift);
     } else if (unscaledW > 0) {
       // Tight viewport (e.g. 1280×720): proportionally scale left so dock never covers canvas
       const availW = Math.max(
         480,
-        window.innerWidth - DOCK_NEEDED - EDGE_PAD,
+        window.innerWidth - dockNeeded - EDGE_PAD,
       );
       desiredScale = Math.min(1, availW / unscaledW);
       desiredDx = EDGE_PAD - unscaledLeft;

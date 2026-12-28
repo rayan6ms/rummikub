@@ -1,10 +1,24 @@
 import { tileCode } from "./types";
 import type { MovePlan, StrategyPlan, Tile } from "./types";
 
-export const DOCK_W = 328;
+export const DOCK_W = 304;
+export const DOCK_W_COMPACT = 276;
+export const COMPACT_BREAKPOINT = 1366;
 export const DOCK_GAP = 10;
 export const EDGE_PAD = 10;
 export const DOCK_NEEDED = DOCK_W + DOCK_GAP + EDGE_PAD;
+
+export function getDockWidth(
+  viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1440,
+): number {
+  return viewportWidth <= COMPACT_BREAKPOINT ? DOCK_W_COMPACT : DOCK_W;
+}
+
+export function getDockNeeded(
+  viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1440,
+): number {
+  return getDockWidth(viewportWidth) + DOCK_GAP + EDGE_PAD;
+}
 
 export interface ParkedTileInfo {
   tile: Tile;
@@ -158,6 +172,29 @@ export function getPendingRemovals(
     });
   });
   return pending;
+}
+
+/**
+ * Returns the subset of a ModifySet step's `removed` tiles that WERE already pulled
+ * away by an earlier completed consumer step, so the overlay can softly dim those
+ * stale slots on the static board capture.
+ */
+export function getAlreadyRemovedTiles(
+  stepIdx: number,
+  removed: readonly Tile[],
+  provenance: PlanProvenance | null,
+  completedSteps: ReadonlySet<number>,
+): Tile[] {
+  if (removed.length === 0) return [];
+  const targets = provenance?.removedTargets.get(stepIdx) ?? [];
+  const done: Tile[] = [];
+  removed.forEach((tile, i) => {
+    const target = targets[i] ?? null;
+    if (target !== null && completedSteps.has(target)) {
+      done.push(tile);
+    }
+  });
+  return done;
 }
 
 /**

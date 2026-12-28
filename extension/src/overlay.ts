@@ -1,5 +1,6 @@
 import {
   buildPlanProvenance,
+  getAlreadyRemovedTiles,
   getPendingRemovals,
   isTransferFromParked,
 } from "./step-tracker";
@@ -362,10 +363,47 @@ export class CanvasOverlay {
       const dstSet = det.table_sets[step.anchor_set_idx];
       if (!dstSet) return;
 
+      // Dim any tiles in this anchored set that were ALREADY moved away by an earlier completed step
+      const alreadyRemoved = getAlreadyRemovedTiles(
+        stepIdx,
+        step.removed,
+        this.provenance,
+        this.completedSteps,
+      );
+      const consumedIndices = new Set<number>();
+      if (alreadyRemoved.length > 0) {
+        const remQueue = alreadyRemoved.map((tile) => ({ tile, used: false }));
+        dstSet.tiles.forEach((dt, tIdx) => {
+          const item = remQueue.find(
+            (q) =>
+              !q.used &&
+              (tileCode(q.tile) === tileCode(dt.tile) ||
+                (q.tile.kind === "joker" && dt.tile.kind === "joker")),
+          );
+          if (!item) return;
+          item.used = true;
+          consumedIndices.add(tIdx);
+        });
+      }
+
+      // Compute tight bbox around the remaining (still-present) tiles in this set
+      const remainingTiles = dstSet.tiles.filter(
+        (_, tIdx) => !consumedIndices.has(tIdx),
+      );
+      const activeDstBBox =
+        remainingTiles.length > 0
+          ? unionBBox(remainingTiles.map((dt) => dt.bbox))
+          : dstSet.bbox;
+
+      // Visually fade out already-moved slots so the board matches what is actually on felt now
+      for (const tIdx of consumedIndices) {
+        this.drawAlreadyMovedSlot(dstSet.tiles[tIdx].bbox);
+      }
+
       // Determine where arrows attach so we place the set-letter badge away from arrowheads
       const usedSlots = new Set<number>();
       const attachPoints = step.added.map((tr) =>
-        this.pickAttachPoint(dstSet.bbox, step.after, tr.tile, usedSlots),
+        this.pickAttachPoint(activeDstBBox, step.after, tr.tile, usedSlots),
       );
       const leftOrTopIncoming = attachPoints.some(
         (pt) => pt.side === "left" || pt.side === "top",
@@ -374,7 +412,7 @@ export class CanvasOverlay {
       const dstLetter =
         touchedLabels.get(step.anchor_set_idx) ?? String(stepIdx + 1);
       this.drawSetOutline(
-        dstSet.bbox,
+        activeDstBBox,
         dstLetter,
         "#ffffff",
         false,
@@ -390,21 +428,22 @@ export class CanvasOverlay {
       );
       if (pendingOut.length > 0) {
         const remQueue = pendingOut.map((item) => ({ ...item, used: false }));
-        for (const dt of dstSet.tiles) {
+        dstSet.tiles.forEach((dt, tIdx) => {
+          if (consumedIndices.has(tIdx)) return;
           const item = remQueue.find(
             (q) =>
               !q.used &&
               (tileCode(q.tile) === tileCode(dt.tile) ||
                 (q.tile.kind === "joker" && dt.tile.kind === "joker")),
           );
-          if (!item) continue;
+          if (!item) return;
           item.used = true;
           const badge =
             item.targetStepIdx !== null
               ? `OUT →${item.targetStepIdx + 1}`
               : "OUT";
           this.drawOutgoingTile(dt.bbox, badge);
-        }
+        });
       }
 
       // Highlight source tiles & draw edge-anchored curved arrows to target set
@@ -595,10 +634,10 @@ export class CanvasOverlay {
       );
       zones.set(stepIdx, zone);
       reserved.push({
-        x: zone.x - 10,
-        y: zone.y - 10,
-        w: zone.w + 20,
-        h: zone.h + 20,
+        x: zone.x - 5,
+        y: zone.y - 5,
+        w: zone.w + 10,
+        h: zone.h + 10,
       });
     });
 
@@ -633,35 +672,42 @@ export class CanvasOverlay {
     centroid: { x: number; y: number },
     extraObstacles: BBox[],
   ): BBox {
-    let tileW = 42;
-    let tileH = 56;
+    let tileW = 38;
+    let tileH = 50;
     const sample = det.table_sets[0]?.tiles[0];
     if (sample) {
-      tileW = Math.max(30, Math.min(56, sample.bbox.w));
-      tileH = Math.max(40, Math.min(72, sample.bbox.h));
+      tileW = Math.round(Math.max(28, Math.min(45, sample.bbox.w * 0.9)));
+      tileH = Math.round(Math.max(38, Math.min(58, sample.bbox.h * 0.9)));
     }
 
-    const padX = 8;
-    const padY = 8;
-    const gap = 3;
+    const padX = 6;
+    const padY = 6;
+    const gap = 2;
     const zoneW = Math.round(
       tileCount * tileW + Math.max(0, tileCount - 1) * gap + padX * 2,
     );
     const zoneH = Math.round(tileH + padY * 2);
 
-    const minX = Math.round(det.width * 0.13);
-    const maxX = Math.max(minX, Math.round(det.width * 0.82) - zoneW);
-    const minY = Math.round(det.height * 0.05);
-    const maxY = Math.max(minY, Math.round(det.rack_top_y) - zoneH - 18);
+    const minX = Math.round(det.width * 0.125);
+    const maxX = Math.max(minX, Math.round(det.width * 0.87) - zoneW);
+    const minY = Math.round(det.height * 0.03);
+    const maxY = Math.max(minY, Math.round(det.rack_top_y) - zoneH - 12);
 
-    const obstacles = [
+    // Avoid existing sets, previously reserved zones, and the top-right collapse button
+    const obstacles: BBox[] = [
       ...det.table_sets.map((s) => ({
-        x: s.bbox.x - 8,
-        y: s.bbox.y - 8,
-        w: s.bbox.w + 16,
-        h: s.bbox.h + 16,
+        x: s.bbox.x - 3,
+        y: s.bbox.y - 3,
+        w: s.bbox.w + 6,
+        h: s.bbox.h + 6,
       })),
       ...extraObstacles,
+      {
+        x: Math.round(det.width * 0.85),
+        y: 0,
+        w: Math.round(det.width * 0.15),
+        h: Math.round(det.height * 0.14),
+      },
     ];
 
     let best: BBox = {
@@ -672,8 +718,8 @@ export class CanvasOverlay {
     };
     let bestScore = Number.POSITIVE_INFINITY;
 
-    const cols = 16;
-    const rows = 12;
+    const cols = 32;
+    const rows = 24;
     for (let r = 0; r <= rows; r++) {
       const y = minY + ((maxY - minY) * r) / rows;
       for (let c = 0; c <= cols; c++) {
@@ -694,7 +740,9 @@ export class CanvasOverlay {
         const cx = x + zoneW / 2;
         const cy = y + zoneH / 2;
         const dist = Math.hypot(cx - centroid.x, cy - centroid.y);
-        const score = overlapArea * 50 + dist;
+        // Strictly prefer any true zero-overlap open felt slot over any overlapping position
+        const score =
+          overlapArea === 0 ? dist : 1_000_000 + overlapArea * 100 + dist;
         if (score < bestScore) {
           bestScore = score;
           best = {
@@ -760,9 +808,9 @@ export class CanvasOverlay {
     this.svg.appendChild(pillTxt);
 
     // Render crisp miniature ghost tile slots inside the drop zone
-    const padX = 8;
-    const padY = 8;
-    const gap = 3;
+    const padX = 6;
+    const padY = 6;
+    const gap = 2;
     const count = Math.max(1, tiles.length);
     const slotW = (zone.w - padX * 2 - gap * (count - 1)) / count;
     const slotH = zone.h - padY * 2;
@@ -1009,6 +1057,22 @@ export class CanvasOverlay {
         height: String(b.h + 4),
         rx: "5",
         fill: `rgba(8, 15, 29, ${opacity})`,
+      }),
+    );
+  }
+
+  private drawAlreadyMovedSlot(b: BBox): void {
+    this.svg.appendChild(
+      el("rect", {
+        x: String(b.x - 1),
+        y: String(b.y - 1),
+        width: String(b.w + 2),
+        height: String(b.h + 2),
+        rx: "5",
+        fill: "rgba(8, 15, 29, 0.72)",
+        stroke: "rgba(148, 163, 184, 0.35)",
+        "stroke-width": "1.5",
+        "stroke-dasharray": "4 3",
       }),
     );
   }
@@ -1413,6 +1477,25 @@ function pickEdgeStart(
   return {
     x: cx + dx * t,
     y: cy + dy * t,
+  };
+}
+
+function unionBBox(boxes: BBox[]): BBox {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const b of boxes) {
+    minX = Math.min(minX, b.x);
+    minY = Math.min(minY, b.y);
+    maxX = Math.max(maxX, b.x + b.w);
+    maxY = Math.max(maxY, b.y + b.h);
+  }
+  return {
+    x: minX,
+    y: minY,
+    w: Math.max(1, maxX - minX),
+    h: Math.max(1, maxY - minY),
   };
 }
 
