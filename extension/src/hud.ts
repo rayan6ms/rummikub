@@ -1659,7 +1659,12 @@ export class SolverHud {
       this.body.appendChild(doneBox);
     } else {
       const verdict = document.createElement("div");
-      verdict.className = `verdict ${isWin ? "win" : "play"}`;
+      const verdictTone = isWin
+        ? "win"
+        : plan.solution.playable
+          ? "play"
+          : "draw";
+      verdict.className = `verdict ${verdictTone}`;
       verdict.setAttribute("role", "status");
       verdict.setAttribute("aria-live", "polite");
       const deadwoodDrop = Math.max(
@@ -1673,7 +1678,9 @@ export class SolverHud {
       const subText =
         this.selectedPlanIdx === 0
           ? advice.tip
-          : `${plan.reason} · ${plan.move_plan.total_drags} drag${plan.move_plan.total_drags === 1 ? "" : "s"} · ${plan.rack_after.deadwood_points} pts left`;
+          : !plan.solution.playable
+            ? `${plan.reason} · ${plan.rack_after.deadwood_points} pts in hand`
+            : `${plan.reason} · ${plan.move_plan.total_drags} drag${plan.move_plan.total_drags === 1 ? "" : "s"} · ${plan.rack_after.deadwood_points} pts left`;
       verdict.innerHTML = `<div class="verdict-title">${escapeHtml(titleText)}</div><div class="verdict-sub">${escapeHtml(subText)}</div>`;
       this.body.appendChild(verdict);
     }
@@ -1692,7 +1699,10 @@ export class SolverHud {
         btn.setAttribute("role", "tab");
         btn.setAttribute("aria-selected", String(idx === this.selectedPlanIdx));
         const d = p.move_plan.total_drags;
-        btn.innerHTML = `${escapeHtml(p.label)} <span class="plan-drag-pill">${d} drag${d === 1 ? "" : "s"}</span>`;
+        const pillText = p.solution.playable
+          ? `${d} drag${d === 1 ? "" : "s"}`
+          : "draw";
+        btn.innerHTML = `${escapeHtml(p.label)} <span class="plan-drag-pill">${pillText}</span>`;
         btn.addEventListener("click", () => {
           if (this.selectedPlanIdx === idx) return;
           this.selectedPlanIdx = idx;
@@ -2750,7 +2760,9 @@ function formatSecondaryHeadline(
     case "quick_play":
       return `Quick move — play ${plan.solution.tiles_played} tile${plan.solution.tiles_played === 1 ? "" : "s"}`;
     case "hold_joker":
-      return `Hold Joker — play ${plan.solution.tiles_played} tile${plan.solution.tiles_played === 1 ? "" : "s"}`;
+      return !plan.solution.playable
+        ? "Hold Joker — draw a tile"
+        : `Hold Joker — play ${plan.solution.tiles_played} tile${plan.solution.tiles_played === 1 ? "" : "s"}`;
     case "use_joker":
       return `Spend Joker — play ${plan.solution.tiles_played} tile${plan.solution.tiles_played === 1 ? "" : "s"}`;
     case "max_points":

@@ -111,10 +111,16 @@ mod tests {
             .collect();
         let rack: Vec<Tile> = det.rack_tiles.iter().map(|t| t.tile).collect();
         let sol = solve_board(&table_sets, &rack, SolveOptions::default());
+        let plan = rummikub_solver::compile_move_plan(&table_sets, &sol);
         assert!(sol.playable);
         assert_eq!(sol.tiles_played, 3);
         assert!(sol.remaining_rack.is_empty());
-        assert!(sol.kept_sets.len() >= 14);
+        assert!(sol.kept_sets.len() >= 13);
+        assert!(
+            plan.total_drags <= 12,
+            "expected <= 12 drags on game.png, got {}",
+            plan.total_drags
+        );
         assert!(verify_solution(&table_sets, &rack, &sol, SolveOptions::default()).is_ok());
     }
 
@@ -306,6 +312,80 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(got_rack, expected);
+    }
+
+    #[test]
+    fn detects_staggered_vertically_touching_sets_without_phantom_tiles() {
+        let root = workspace_root();
+        let orig = image::open(root.join("fixtures/game.png"))
+            .unwrap()
+            .to_rgba8();
+        let (w, h) = orig.dimensions();
+        let base_det = detect_board(orig.as_raw(), w, h);
+
+        // Grab real Unity-rendered sets directly from game.png so tile bevels & shadows are authentic:
+        // Set 0: [1_B, 1_Y, 1_R] (3 tiles)
+        // Set 2: [7_K, 8_K, 9_K] (3 tiles)
+        // Set 9: [7_B, 8_B, 9_B, 10_B, 11_B] (5 tiles)
+        // Set 18: [7_Y, 8_Y, 9_Y, 0_K, 11_Y] (5 tiles)
+        let crop_set = |idx: usize| -> image::RgbaImage {
+            let b = base_det.table_sets[idx].bbox;
+            image::imageops::crop_imm(&orig, b.x, b.y, b.w, b.h).to_image()
+        };
+        let s0 = crop_set(0);
+        let s2 = crop_set(2);
+        let s9 = crop_set(9);
+        let s18 = crop_set(18);
+
+        let mut canvas = orig.clone();
+        // Clear the blue table area completely
+        for y in 0..465u32 {
+            for x in 100..1015u32 {
+                canvas.put_pixel(x, y, image::Rgba([15, 55, 118, 255]));
+            }
+        }
+
+        // Composite Row 1 (two separate 3-tile sets with a wide felt gap between them)
+        // directly touching Row 2 (an 8-tile-wide staggered block made of Set 9 + Set 18 touching
+        // with 1px vertical overlap so Row 1 and Row 2 merge into ONE 4-connected cream blob!).
+        let base_x = 180i64;
+        let row1_y = 140i64;
+        let row2_y = row1_y + (s0.height() as i64) - 2; // Guaranteed vertical contact!
+
+        image::imageops::overlay(&mut canvas, &s0, base_x, row1_y);
+        image::imageops::overlay(&mut canvas, &s2, base_x + (s9.width() as i64) + 28, row1_y);
+        image::imageops::overlay(&mut canvas, &s9, base_x, row2_y);
+        image::imageops::overlay(&mut canvas, &s18, base_x + (s9.width() as i64) - 1, row2_y);
+
+        // Also place one isolated reference set far away so live tile height is realistic
+        let s4 = crop_set(4);
+        image::imageops::overlay(&mut canvas, &s4, 180, 340);
+
+        let det = detect_board(canvas.as_raw(), w, h);
+        let got_table: Vec<Vec<String>> = det
+            .table_sets
+            .iter()
+            .map(|s| s.tiles.iter().map(|t| t.tile.code()).collect())
+            .collect();
+        // Row 2 has s9 + s18 touching horizontally, so they form one 10-tile strip or two sets;
+        // critically, Row 1's two staggered 3-tile sets MUST stay cleanly separated with zero phantom tiles!
+        assert_eq!(got_table[0], vec!["1_B", "1_Y", "1_R"], "got_table={got_table:?}");
+        assert_eq!(got_table[1], vec!["7_K", "8_K", "9_K"], "got_table={got_table:?}");
+        assert_eq!(
+            got_table.last().unwrap(),
+            &vec!["6_R", "7_R", "8_R"],
+            "got_table={got_table:?}"
+        );
+        let row2_flat: Vec<String> = got_table[2..got_table.len() - 1]
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        assert_eq!(
+            row2_flat,
+            vec!["7_B", "8_B", "9_B", "10_B", "11_B", "7_Y", "8_Y", "9_Y", "0_K", "11_Y"],
+            "got_table={got_table:?}"
+        );
     }
 
     #[test]

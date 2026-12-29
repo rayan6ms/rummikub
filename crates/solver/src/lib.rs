@@ -105,43 +105,382 @@ pub fn solve_board(
         .map(|raw| TileSet::try_from_tiles(raw))
         .collect();
 
-    let mut locked = vec![false; table_sets.len()];
-    let mut free_table = total_table_counts;
-
-    if options.minimize_disruption && !table_sets.is_empty() {
-        let set_counts: Vec<TileCounts> = table_sets
-            .iter()
-            .map(|s| TileCounts::from_tiles(s))
-            .collect();
-
-        // Order longer valid sets first so big runs stay intact whenever possible
-        let mut order: Vec<usize> = (0..table_sets.len())
-            .filter(|&i| parsed_table[i].is_some())
-            .collect();
-        order.sort_by(|&a, &b| table_sets[b].len().cmp(&table_sets[a].len()));
-
-        lock_sets_batch(
-            &order,
-            &set_counts,
-            &mut free_table,
-            &mut locked,
+    if !options.minimize_disruption || table_sets.is_empty() {
+        let locked = vec![false; table_sets.len()];
+        return reconstruct_from_locked(
+            table_sets,
+            &parsed_table,
+            &locked,
+            &total_table_counts,
+            rack,
             &rack_counts,
-            options.objective,
-            target_score,
-        );
+            options,
+        )
+        .unwrap_or_else(|| unplayable_result(table_sets, rack));
     }
 
-    // Final single reconstruction pass on ONLY the minimal unlocked sub-board!
-    let unlocked_jokers = collect_unlocked_jokers(table_sets, &locked, None, rack);
-    let Some(best_sub_sol) = solve_dp(
-        &free_table,
-        &rack_counts,
+    let set_counts: Vec<TileCounts> = table_sets
+        .iter()
+        .map(|s| TileCounts::from_tiles(s))
+        .collect();
+    let valid_indices: Vec<usize> = (0..table_sets.len())
+        .filter(|&i| parsed_table[i].is_some())
+        .collect();
+
+    let mut candidate_masks: Vec<(Vec<bool>, TileCounts)> = Vec::new();
+
+    // Fast path 0: check if pure-rack play (locking ALL valid table sets) achieves target_score
+    let mut all_locked_free = total_table_counts;
+    let mut all_sub_ok = true;
+    for &idx in &valid_indices {
+        if !all_locked_free.sub_counts(&set_counts[idx]) {
+            all_sub_ok = false;
+            break;
+        }
+    }
+    if all_sub_ok
+        && solve_dp_score_only(&all_locked_free, &rack_counts, options.objective, false)
+            .is_some_and(|sc| sc.same_primary(target_score))
+    {
+        let mut locked = vec![false; table_sets.len()];
+        for &idx in &valid_indices {
+            locked[idx] = true;
+        }
+        candidate_masks.push((locked, all_locked_free));
+    }
+
+    // Fast path 1: when all table sets are valid and 0-set failed, probe all 1-set plays.
+    // Each probe has only 3-13 tiles (~5 us) and guarantees finding the minimum-drag 1-set
+    // move instead of accidentally locking it and triggering a multi-set chain!
+    if candidate_masks.is_empty() && valid_indices.len() == table_sets.len() {
+        for &idx in &valid_indices {
+            if solve_dp_score_only(&set_counts[idx], &rack_counts, options.objective, false)
+                .is_some_and(|sc| sc.same_primary(target_score))
+            {
+                let mut locked = vec![true; table_sets.len()];
+                locked[idx] = false;
+                candidate_masks.push((locked, set_counts[idx]));
+            }
+        }
+    }
+
+    // Multi-set portfolio: try complementary locking orders and pick the lowest-drag plan
+    if candidate_masks.is_empty() {
+        let affinities: Vec<u32> = table_sets
+            .iter()
+            .map(|s| set_rack_affinity(s, &rack_counts))
+            .collect();
+        let has_joker: Vec<bool> = table_sets
+            .iter()
+            .map(|s| s.iter().any(|t| t.is_joker()))
+            .collect();
+
+        // Order 1: longest sets locked first (preserves big runs)
+        let mut ord_len_desc = valid_indices.clone();
+        ord_len_desc.sort_by(|&a, &b| table_sets[b].len().cmp(&table_sets[a].len()).then(a.cmp(&b)));
+
+        // Order 2: lock rack-unrelated sets first so rack-adjacent sets stay open for direct appends
+        let mut ord_affinity = valid_indices.clone();
+        ord_affinity.sort_by(|&a, &b| {
+            affinities[a]
+                .cmp(&affinities[b])
+                .then_with(|| table_sets[b].len().cmp(&table_sets[a].len()))
+                .then(a.cmp(&b))
+        });
+
+        // Order 3 (only if any table set has a joker and differs from Order 2): lock joker sets first
+        let mut orders: Vec<Vec<usize>> = vec![ord_len_desc, ord_affinity];
+        if has_joker.iter().any(|&h| h) {
+            let mut ord_joker_keep = valid_indices.clone();
+            ord_joker_keep.sort_by(|&a, &b| {
+                has_joker[b]
+                    .cmp(&has_joker[a])
+                    .then_with(|| table_sets[b].len().cmp(&table_sets[a].len()))
+                    .then(a.cmp(&b))
+            });
+            if !orders.contains(&ord_joker_keep) {
+                orders.push(ord_joker_keep);
+            }
+        }
+
+        for order in &orders {
+            let mut locked = vec![false; table_sets.len()];
+            let mut free_table = total_table_counts;
+            lock_sets_batch(
+                order,
+                &set_counts,
+                &mut free_table,
+                &mut locked,
+                &rack_counts,
+                options.objective,
+                target_score,
+            );
+            if !candidate_masks.iter().any(|(m, _)| m == &locked) {
+                candidate_masks.push((locked, free_table));
+            }
+        }
+    }
+
+    let mut best: Option<(SolveResult, Vec<bool>, TileCounts, PlanRank)> = None;
+    for (locked, free_table) in &candidate_masks {
+        let Some(res) = reconstruct_from_locked(
+            table_sets,
+            &parsed_table,
+            locked,
+            free_table,
+            rack,
+            &rack_counts,
+            options,
+        ) else {
+            continue;
+        };
+        let rank = rank_solution(table_sets, &res);
+        let take = match &best {
+            None => true,
+            Some((_, _, _, best_rank)) => rank < *best_rank,
+        };
+        if take {
+            best = Some((res, locked.clone(), *free_table, rank));
+        }
+    }
+
+    let Some((mut result, best_locked, best_free_table, best_rank)) = best else {
+        return unplayable_result(table_sets, rack);
+    };
+
+    // Drag-reduction pass: for complex multi-set rearrangements (>= 6 drags), check if
+    // peeling any directly extendable rack tile onto a locked table set strictly reduces
+    // total physical drags (e.g. two 1-drag appends instead of splitting a 5-tile run).
+    if best_rank.0 >= 6
+        && let Some(improved) = try_peel_direct_appends(
+            table_sets,
+            &parsed_table,
+            &best_locked,
+            &best_free_table,
+            rack,
+            options,
+            &result,
+            best_rank,
+        )
+    {
+        result = improved;
+    }
+
+    debug_assert!(verify_solution(table_sets, rack, &result, options).is_ok());
+    result
+}
+
+type PlanRank = (u32, usize, usize, usize, u32, u32);
+
+struct PeelChoice {
+    set_idx: usize,
+    tile: Tile,
+    ext_set: TileSet,
+    result: SolveResult,
+    rank: PlanRank,
+}
+
+fn rank_solution(table_sets: &[Vec<Tile>], res: &SolveResult) -> PlanRank {
+    let plan = compile_move_plan(table_sets, res);
+    let after = evaluate_rack(&res.remaining_rack);
+    (
+        plan.total_drags,
+        plan.dissolved_sets.len(),
+        res.touched_sets.len(),
+        plan.steps.len(),
+        after.orphan_tiles,
+        u32::MAX - after.connected_tiles,
+    )
+}
+
+fn try_extend_set_with_tile(raw: &[Tile], tile: Tile) -> Option<TileSet> {
+    let mut appended = Vec::with_capacity(raw.len() + 1);
+    appended.extend_from_slice(raw);
+    appended.push(tile);
+    if let Some(ts) = TileSet::try_from_tiles(&appended) {
+        return Some(ts);
+    }
+    let mut prepended = Vec::with_capacity(raw.len() + 1);
+    prepended.push(tile);
+    prepended.extend_from_slice(raw);
+    TileSet::try_from_tiles(&prepended)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_peel_direct_appends(
+    table_sets: &[Vec<Tile>],
+    parsed_table: &[Option<TileSet>],
+    base_locked: &[bool],
+    base_free_table: &TileCounts,
+    rack: &[Tile],
+    options: SolveOptions,
+    base_result: &SolveResult,
+    base_rank: PlanRank,
+) -> Option<SolveResult> {
+    let mut cur_best_res = base_result.clone();
+    let mut cur_best_rank = base_rank;
+    let mut cur_locked = base_locked.to_vec();
+    let mut cur_rack: Vec<Tile> = rack.to_vec();
+    let mut peeled: Vec<(usize, Tile, TileSet)> = Vec::new();
+    let mut improved_any = false;
+
+    loop {
+        let mut round_best: Option<PeelChoice> = None;
+
+        // Deduplicate non-joker played tiles currently left to place
+        let mut candidate_tiles: Vec<Tile> = Vec::new();
+        for &t in &cur_best_res.played_from_rack {
+            if !t.is_joker()
+                && !peeled.iter().any(|(_, pt, _)| *pt == t)
+                && !candidate_tiles.contains(&t)
+            {
+                candidate_tiles.push(t);
+            }
+        }
+        // Only try tiles still present in cur_rack
+        candidate_tiles.retain(|t| cur_rack.contains(t));
+
+        for tile in candidate_tiles {
+            let Some(pos) = cur_rack.iter().position(|&t| t == tile) else {
+                continue;
+            };
+            // Find locked table sets that can absorb `tile` in 1 drag
+            let extendable: Vec<(usize, TileSet)> = (0..table_sets.len())
+                .filter(|&i| cur_locked[i])
+                .filter_map(|i| try_extend_set_with_tile(&table_sets[i], tile).map(|ts| (i, ts)))
+                .collect();
+            if extendable.is_empty() {
+                continue;
+            }
+
+            // Solve the unlocked sub-board once without `tile`
+            let mut rem_rack = cur_rack.clone();
+            rem_rack.remove(pos);
+            let rem_rack_counts = TileCounts::from_tiles(&rem_rack);
+            let unlocked_jokers = collect_unlocked_jokers(table_sets, base_locked, None, &rem_rack);
+            let Some(sub_dp) = solve_dp(
+                base_free_table,
+                &rem_rack_counts,
+                options.objective,
+                false,
+                &unlocked_jokers,
+            ) else {
+                continue;
+            };
+
+            let tile_pts = match tile {
+                Tile::Number { value, .. } => value as u32,
+                Tile::Joker { .. } => 30,
+            };
+            let peeled_tiles_count = (peeled.len() + 1) as u32;
+            let peeled_pts: u32 = peeled
+                .iter()
+                .map(|(_, t, _)| match t {
+                    Tile::Number { value, .. } => *value as u32,
+                    Tile::Joker { .. } => 30,
+                })
+                .sum::<u32>()
+                + tile_pts;
+            if sub_dp.score.tiles_played as u32 + peeled_tiles_count != base_result.tiles_played
+                || sub_dp.score.points_played as u32 + peeled_pts != base_result.points_played
+                || sub_dp.score.jokers_played as u32 != base_result.jokers_played
+            {
+                continue;
+            }
+
+            let (mut played_from_rack, remaining_rack) =
+                split_rack(&rem_rack, &sub_dp.played_real, sub_dp.jokers_played);
+            for (_, pt, _) in &peeled {
+                played_from_rack.push(*pt);
+            }
+            played_from_rack.push(tile);
+
+            for (set_idx, ext_set) in extendable {
+                let mut trial_locked = cur_locked.clone();
+                trial_locked[set_idx] = false;
+
+                let mut kept_sets = Vec::new();
+                let mut touched_sets = Vec::new();
+                let mut full_table = Vec::new();
+                for (i, &is_locked) in trial_locked.iter().enumerate() {
+                    if is_locked {
+                        kept_sets.push(i);
+                        full_table.push(parsed_table[i].clone().unwrap());
+                    } else {
+                        touched_sets.push(i);
+                    }
+                }
+                let mut new_sets = sub_dp.sets.clone();
+                for (_, _, ps) in &peeled {
+                    new_sets.push(ps.clone());
+                }
+                new_sets.push(ext_set.clone());
+                full_table.extend(new_sets.iter().cloned());
+
+                let candidate = SolveResult {
+                    playable: true,
+                    tiles_played: base_result.tiles_played,
+                    points_played: base_result.points_played,
+                    jokers_played: base_result.jokers_played,
+                    played_from_rack: played_from_rack.clone(),
+                    remaining_rack: remaining_rack.clone(),
+                    kept_sets,
+                    touched_sets,
+                    new_sets,
+                    full_table,
+                };
+                if verify_solution(table_sets, rack, &candidate, options).is_err() {
+                    continue;
+                }
+                let cand_rank = rank_solution(table_sets, &candidate);
+                // Require strictly fewer total physical drags (never trade extra touched sets without saving drags)
+                if cand_rank.0 < cur_best_rank.0
+                    && round_best.as_ref().is_none_or(|b| cand_rank < b.rank)
+                {
+                    round_best = Some(PeelChoice {
+                        set_idx,
+                        tile,
+                        ext_set,
+                        result: candidate,
+                        rank: cand_rank,
+                    });
+                }
+            }
+        }
+
+        let Some(choice) = round_best else {
+            break;
+        };
+        if let Some(pos) = cur_rack.iter().position(|&t| t == choice.tile) {
+            cur_rack.remove(pos);
+        }
+        cur_locked[choice.set_idx] = false;
+        peeled.push((choice.set_idx, choice.tile, choice.ext_set));
+        cur_best_res = choice.result;
+        cur_best_rank = choice.rank;
+        improved_any = true;
+    }
+
+    improved_any.then_some(cur_best_res)
+}
+
+fn reconstruct_from_locked(
+    table_sets: &[Vec<Tile>],
+    parsed_table: &[Option<TileSet>],
+    locked: &[bool],
+    free_table: &TileCounts,
+    rack: &[Tile],
+    rack_counts: &TileCounts,
+    options: SolveOptions,
+) -> Option<SolveResult> {
+    let unlocked_jokers = collect_unlocked_jokers(table_sets, locked, None, rack);
+    let best_sub_sol = solve_dp(
+        free_table,
+        rack_counts,
         options.objective,
         false,
         &unlocked_jokers,
-    ) else {
-        return unplayable_result(table_sets, rack);
-    };
+    )?;
 
     let mut kept_sets = Vec::new();
     let mut touched_sets = Vec::new();
@@ -160,7 +499,7 @@ pub fn solve_board(
     let (played_from_rack, remaining_rack) =
         split_rack(rack, &best_sub_sol.played_real, best_sub_sol.jokers_played);
 
-    let result = SolveResult {
+    Some(SolveResult {
         playable: true,
         tiles_played: best_sub_sol.score.tiles_played as u32,
         points_played: best_sub_sol.score.points_played as u32,
@@ -171,10 +510,36 @@ pub fn solve_board(
         touched_sets,
         new_sets: best_sub_sol.sets,
         full_table,
-    };
+    })
+}
 
-    debug_assert!(verify_solution(table_sets, rack, &result, options).is_ok());
-    result
+/// Measure how directly a table set connects to the player's rack (same-number group
+/// matches, ±1 same-color run extensions, or jokers). Sets with low affinity are locked
+/// first so directly extendable sets stay open for cheap 1-drag plays.
+fn set_rack_affinity(set: &[Tile], rack_counts: &TileCounts) -> u32 {
+    let mut score = 0u32;
+    for &t in set {
+        match t {
+            Tile::Joker { .. } => score += 3,
+            Tile::Number { color, value } if (1..=13).contains(&value) => {
+                let n = (value - 1) as usize;
+                let c = color as usize;
+                if n >= 1 && rack_counts.counts[n - 1][c] > 0 {
+                    score += 3;
+                }
+                if n + 1 < 13 && rack_counts.counts[n + 1][c] > 0 {
+                    score += 3;
+                }
+                for (oc, &cnt) in rack_counts.counts[n].iter().enumerate() {
+                    if oc != c && cnt > 0 {
+                        score += 2;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    score
 }
 
 /// Strictly verify every Rummikub invariant on a `SolveResult`.
@@ -307,7 +672,10 @@ fn lock_sets_batch(
             break;
         }
     }
-    if ok && solve_dp_score_only(&trial, rack_counts, objective, false) == Some(target_score) {
+    if ok
+        && solve_dp_score_only(&trial, rack_counts, objective, false)
+            .is_some_and(|sc| sc.same_primary(target_score))
+    {
         *free_table = trial;
         for &idx in candidates {
             locked[idx] = true;
@@ -796,5 +1164,80 @@ mod tests {
         assert!(TileSet::try_from_tiles(&parse_set(&["0_K", "0_R", "0_K"])).is_none());
         assert!(TileSet::try_from_tiles(&parse_set(&["2_K", "0_R", "4_K"])).is_some());
         assert!(TileSet::try_from_tiles(&parse_set(&["6_R", "5_R", "4_R"])).is_some());
+    }
+
+    #[test]
+    fn smart_mode_holds_joker_with_draw_when_burning_for_zero_or_one_real_tile() {
+        let table = vec![parse_set(&["5_R", "6_R", "7_R"])];
+
+        // 0 real tiles: only legal move is laying the Joker itself onto the table
+        let rack_zero = parse_set(&["0_K", "1_B", "11_Y"]);
+        let smart0 = recommend_strategies(&table, &rack_zero, GameMode::Smart);
+        assert!(smart0.playable);
+        assert_eq!(smart0.headline, "Hold Joker — draw a tile");
+        assert_eq!(smart0.plans[0].kind, PlanKind::HoldJoker);
+        assert!(!smart0.plans[0].solution.playable);
+        assert_eq!(smart0.plans[0].move_plan.total_drags, 0);
+        assert_eq!(smart0.plans[1].kind, PlanKind::UseJoker);
+        assert_eq!(smart0.plans[1].solution.tiles_played, 1);
+
+        // Endgame still burns the -30pt Joker immediately!
+        let endgame0 = recommend_strategies(&table, &rack_zero, GameMode::Endgame);
+        assert!(endgame0.playable);
+        assert_eq!(endgame0.plans[0].kind, PlanKind::MaxPoints);
+        assert_eq!(endgame0.plans[0].solution.jokers_played, 1);
+
+        // 1 real tile + Joker: still advises drawing & holding Joker in Smart mode
+        let rack_one = parse_set(&["0_K", "9_R", "1_B", "11_Y"]);
+        let smart1 = recommend_strategies(&table, &rack_one, GameMode::Smart);
+        assert!(smart1.playable);
+        assert_eq!(smart1.plans[0].kind, PlanKind::HoldJoker);
+        assert!(!smart1.plans[0].solution.playable);
+        assert_eq!(smart1.plans[1].kind, PlanKind::UseJoker);
+        assert_eq!(smart1.plans[1].solution.tiles_played, 2);
+
+        // 2 real tiles + Joker (genuine 3-tile meld): worth spending Joker!
+        let rack_two = parse_set(&["10_R", "11_R", "0_K", "1_B", "2_Y"]);
+        let smart2 = recommend_strategies(&[], &rack_two, GameMode::Smart);
+        assert!(smart2.playable);
+        assert_eq!(smart2.plans[0].kind, PlanKind::BestPlay);
+        assert_eq!(smart2.plans[0].solution.tiles_played, 3);
+        assert_eq!(smart2.plans[0].solution.jokers_played, 1);
+    }
+
+    #[test]
+    fn dp_tie_breaking_sheds_orphan_tile_and_preserves_connected_pair() {
+        // Table group [7_K, 7_Y, 7_B, 7_R] can spare AT MOST one 7 (either 7_R or 7_B).
+        // Playing [6_R, 8_R] (2 tiles, 14 pts) leaves [4_R, 6_B, 8_B] (4_R stranded as orphan).
+        // Playing [6_B, 8_B] (2 tiles, 14 pts) leaves [4_R, 6_R, 8_R] (0 orphans, all connected!).
+        let table = vec![parse_set(&["7_K", "7_Y", "7_B", "7_R"])];
+        let rack = parse_set(&["6_R", "8_R", "4_R", "6_B", "8_B"]);
+        let res = solve_board(&table, &rack, SolveOptions::default());
+        assert!(res.playable);
+        assert_eq!(res.tiles_played, 2);
+        assert_eq!(res.points_played, 14);
+        assert_eq!(res.played_from_rack, parse_set(&["6_B", "8_B"]));
+        assert_eq!(evaluate_rack(&res.remaining_rack).orphan_tiles, 0);
+        assert!(verify_solution(&table, &rack, &res, SolveOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn solver_chooses_one_drag_append_over_multi_set_rearrangement() {
+        // Set 0 (len 5) can accept 4_B in 1 drag.
+        // Sets 1..3 (len 3 each) could ALSO absorb 4_B via a multi-set chain if Set 0 were locked.
+        let table = vec![
+            parse_set(&["5_B", "6_B", "7_B", "8_B", "9_B"]),
+            parse_set(&["1_B", "2_B", "3_B"]),
+            parse_set(&["4_R", "4_K", "4_Y"]),
+            parse_set(&["10_K", "11_K", "12_K"]),
+        ];
+        let rack = parse_set(&["4_B", "13_Y"]);
+        let res = solve_board(&table, &rack, SolveOptions::default());
+        let plan = compile_move_plan(&table, &res);
+        assert!(res.playable);
+        assert_eq!(res.tiles_played, 1);
+        assert_eq!(res.touched_sets.len(), 1);
+        assert_eq!(plan.total_drags, 1);
+        assert!(verify_solution(&table, &rack, &res, SolveOptions::default()).is_ok());
     }
 }

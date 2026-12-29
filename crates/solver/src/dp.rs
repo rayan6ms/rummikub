@@ -70,15 +70,26 @@ impl TileCounts {
     }
 }
 
-/// Score tracked by the DP. Lexicographically compared according to `Objective`.
+/// Score tracked by the DP. Lexicographically compared according to `Objective`,
+/// with `orphan_bonus` as a strictly lower-priority 4th tie-breaker so tied optimal
+/// plays prefer shedding isolated rack tiles and keeping connected pairs intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Score {
     pub tiles_played: u16,
     pub points_played: u16,
     pub jokers_played: u8,
+    pub orphan_bonus: u16,
 }
 
 impl Score {
+    /// Compare only the primary game-rule optimality fields (ignoring rack-synergy tie-breakers).
+    #[inline]
+    pub fn same_primary(self, other: Self) -> bool {
+        self.tiles_played == other.tiles_played
+            && self.points_played == other.points_played
+            && self.jokers_played == other.jokers_played
+    }
+
     #[inline]
     pub fn better_than(self, other: Self, objective: Objective) -> bool {
         match objective {
@@ -89,7 +100,10 @@ impl Score {
                 if self.jokers_played != other.jokers_played {
                     return self.jokers_played < other.jokers_played;
                 }
-                self.points_played > other.points_played
+                if self.points_played != other.points_played {
+                    return self.points_played > other.points_played;
+                }
+                self.orphan_bonus > other.orphan_bonus
             }
             Objective::MaxPoints => {
                 if self.points_played != other.points_played {
@@ -98,10 +112,51 @@ impl Score {
                 if self.tiles_played != other.tiles_played {
                     return self.tiles_played > other.tiles_played;
                 }
-                self.jokers_played < other.jokers_played
+                if self.jokers_played != other.jokers_played {
+                    return self.jokers_played < other.jokers_played;
+                }
+                self.orphan_bonus > other.orphan_bonus
             }
         }
     }
+}
+
+/// Precompute per-(number, color) rack-shedding tie-break weights:
+/// - `2`: completely isolated orphan tile (no same-color ±1/±2 neighbor and no same-number color partner in rack)
+/// - `1`: weakly connected tile (only 1 partner in rack)
+/// - `0`: strongly connected tile (>= 2 partners in rack)
+///
+/// Duplicate copies of the same tile in rack always get `+2` for the 1st copy played
+/// so playing a redundant duplicate is preferred over breaking a single connected tile.
+fn compute_rack_orphan_weights(rack: &TileCounts) -> [[u8; 4]; 13] {
+    let mut weights = [[0u8; 4]; 13];
+    for n in 0..13 {
+        for c in 0..4 {
+            if rack.counts[n][c] == 0 {
+                continue;
+            }
+            let mut partners = 0u8;
+            if n >= 1 && rack.counts[n - 1][c] > 0 {
+                partners += 1;
+            }
+            if n + 1 < 13 && rack.counts[n + 1][c] > 0 {
+                partners += 1;
+            }
+            if n >= 2 && rack.counts[n - 2][c] > 0 {
+                partners += 1;
+            }
+            if n + 2 < 13 && rack.counts[n + 2][c] > 0 {
+                partners += 1;
+            }
+            for (oc, &cnt) in rack.counts[n].iter().enumerate() {
+                if oc != c && cnt > 0 {
+                    partners += 1;
+                }
+            }
+            weights[n][c] = 3u8.saturating_sub(partners);
+        }
+    }
+    weights
 }
 
 #[derive(Debug, Clone)]
@@ -170,7 +225,7 @@ fn unpack_inner(inner: u64) -> (u32, u8, u8) {
     )
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ColorDecision {
     prev_state: u64,
     played_real: u8,
@@ -181,11 +236,36 @@ struct ColorDecision {
     start: u8,
 }
 
-#[derive(Debug, Clone, Copy)]
+impl ColorDecision {
+    /// Strict total-order tie-breaker (independent of HashMap iteration order across
+    /// 32-bit WASM and 64-bit native): prefers extending existing runs (fewer set splits)
+    /// and starting fewer new runs, then falls back to canonical transition identity.
+    #[inline]
+    fn tie_key(self) -> (u8, u8, u64, u8, u8, u8, u8) {
+        (
+            u8::MAX - self.ext3,
+            self.start,
+            self.prev_state,
+            self.played_real,
+            u8::from(self.in_g1),
+            u8::from(self.in_g2),
+            self.j_run,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GroupCloseDecision {
     prev_inner: u64,
     jg1: u8,
     jg2: u8,
+}
+
+impl GroupCloseDecision {
+    #[inline]
+    fn tie_key(self) -> (u64, u8, u8) {
+        (self.prev_inner, self.jg1, self.jg2)
+    }
 }
 
 /// Exact number-sweep DP solver.
@@ -236,6 +316,11 @@ fn solve_dp_inner(
             max_real[n][c] = (eff_table.counts[n][c] + rack.counts[n][c]).min(2);
         }
     }
+    let orphan_weights = if want_bp {
+        compute_rack_orphan_weights(rack)
+    } else {
+        [[0u8; 4]; 13]
+    };
 
     // Backpointer tables for reconstruction (allocated only when want_bp == true)
     let mut color_bp: Vec<[FxHashMap<u64, (Score, ColorDecision)>; 4]> =
@@ -387,12 +472,25 @@ fn solve_dp_inner(
                                     0
                                 };
 
+                                let delta_orphan = if want_bp && played_real > 0 {
+                                    let base = orphan_weights[n][c] as u16;
+                                    if r_cnt == 2 && played_real == 1 {
+                                        // Playing a redundant duplicate from rack preserves the pair
+                                        base + 2
+                                    } else {
+                                        base * (played_real as u16)
+                                    }
+                                } else {
+                                    0
+                                };
+
                                 let new_sc = Score {
                                     tiles_played: sc.tiles_played
                                         + (played_real as u16)
                                         + (delta_rack_j as u16),
                                     points_played: sc.points_played + delta_pts,
                                     jokers_played: sc.jokers_played + delta_rack_j,
+                                    orphan_bonus: sc.orphan_bonus + delta_orphan,
                                 };
 
                                 let mut nost = set_color_runs(ost, c, nr1, nr2, nr3);
@@ -402,28 +500,33 @@ fn solve_dp_inner(
                                 }
                                 let nist = pack_inner(nost, ng1, ng2);
 
+                                let new_dec = ColorDecision {
+                                    prev_state: ist,
+                                    played_real,
+                                    in_g1,
+                                    in_g2,
+                                    j_run,
+                                    ext3,
+                                    start,
+                                };
                                 let replace = match next_inner.get(&nist) {
                                     None => true,
-                                    Some(&cur) => new_sc.better_than(cur, objective),
+                                    Some(&cur) => {
+                                        if new_sc.better_than(cur, objective) {
+                                            true
+                                        } else if want_bp && new_sc == cur {
+                                            bp.get(&nist).is_none_or(|(_, old_dec)| {
+                                                new_dec.tie_key() < old_dec.tie_key()
+                                            })
+                                        } else {
+                                            false
+                                        }
+                                    }
                                 };
                                 if replace {
                                     next_inner.insert(nist, new_sc);
                                     if want_bp {
-                                        bp.insert(
-                                            nist,
-                                            (
-                                                new_sc,
-                                                ColorDecision {
-                                                    prev_state: ist,
-                                                    played_real,
-                                                    in_g1,
-                                                    in_g2,
-                                                    j_run,
-                                                    ext3,
-                                                    start,
-                                                },
-                                            ),
-                                        );
+                                        bp.insert(nist, (new_sc, new_dec));
                                     }
                                 }
                             }
@@ -490,6 +593,7 @@ fn solve_dp_inner(
                         tiles_played: sc.tiles_played + (delta_rack_j as u16),
                         points_played: sc.points_played + delta_pts,
                         jokers_played: sc.jokers_played + delta_rack_j,
+                        orphan_bonus: sc.orphan_bonus,
                     };
 
                     let mut nost = set_j_used(ost, new_j_used);
@@ -497,24 +601,29 @@ fn solve_dp_inner(
                         nost = set_pts_cap(nost, new_pts_cap);
                     }
 
+                    let new_dec = GroupCloseDecision {
+                        prev_inner: ist,
+                        jg1,
+                        jg2,
+                    };
                     let replace = match next_outer.get(&nost) {
                         None => true,
-                        Some(&cur) => new_sc.better_than(cur, objective),
+                        Some(&cur) => {
+                            if new_sc.better_than(cur, objective) {
+                                true
+                            } else if want_bp && new_sc == cur {
+                                step_close_bp.get(&nost).is_none_or(|(_, old_dec)| {
+                                    new_dec.tie_key() < old_dec.tie_key()
+                                })
+                            } else {
+                                false
+                            }
+                        }
                     };
                     if replace {
                         next_outer.insert(nost, new_sc);
                         if want_bp {
-                            step_close_bp.insert(
-                                nost,
-                                (
-                                    new_sc,
-                                    GroupCloseDecision {
-                                        prev_inner: ist,
-                                        jg1,
-                                        jg2,
-                                    },
-                                ),
-                            );
+                            step_close_bp.insert(nost, (new_sc, new_dec));
                         }
                     }
                 }
@@ -543,7 +652,9 @@ fn solve_dp_inner(
         }
         let take = match best_final {
             None => true,
-            Some((_, best_sc)) => sc.better_than(best_sc, objective),
+            Some((best_ost, best_sc)) => {
+                sc.better_than(best_sc, objective) || (sc == best_sc && ost < best_ost)
+            }
         };
         if take {
             best_final = Some((ost, sc));

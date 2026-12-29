@@ -389,6 +389,8 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
     let eff_max_single_h = (approx_row_h * 1.48).min(max_single_h as f32) as u32;
 
     // Split vertically stacked multi-row blobs (e.g. 2-4 rows touching on a dense zoomed-out table)
+    // and re-trim each horizontal slice against the cream mask so staggered/unequal-width sets
+    // (e.g. a 3-tile set touching a 6-tile set vertically) never inherit phantom felt width.
     let mut row_boxes: Vec<BBox> = Vec::with_capacity(raw_boxes.len() + 8);
     for (bbox, _) in raw_boxes {
         if bbox.h > eff_max_single_h {
@@ -398,12 +400,17 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
                 let sy0 = vsplits[i];
                 let sy1 = vsplits[i + 1];
                 if sy1 > sy0 + min_tile_h / 2 {
-                    row_boxes.push(BBox {
-                        x: bbox.x,
-                        y: sy0,
-                        w: bbox.w,
-                        h: sy1 - sy0,
-                    });
+                    extract_row_slice_boxes(
+                        &mask,
+                        w,
+                        bbox.x,
+                        bbox.x + bbox.w,
+                        sy0,
+                        sy1,
+                        min_tile_w,
+                        min_tile_h,
+                        &mut row_boxes,
+                    );
                 }
             }
         } else {
@@ -724,6 +731,118 @@ fn union_bbox(tiles: &[DetectedTile]) -> BBox {
         y: y0,
         w: x1.saturating_sub(x0),
         h: y1.saturating_sub(y0),
+    }
+}
+
+/// Extract tight horizontal tile-strip bounding boxes from a single vertically-sliced row
+/// band `[sy0..sy1)` using the already-computed cream `mask`. Handles staggered or unequal-width
+/// sets that touched vertically (including multiple separate sets on the same row slice).
+#[allow(clippy::too_many_arguments)]
+fn extract_row_slice_boxes(
+    mask: &[u8],
+    img_w: usize,
+    x0: u32,
+    x1: u32,
+    sy0: u32,
+    sy1: u32,
+    min_tile_w: u32,
+    min_tile_h: u32,
+    out: &mut Vec<BBox>,
+) {
+    let slice_h = sy1.saturating_sub(sy0) as usize;
+    let span_w = x1.saturating_sub(x0) as usize;
+    if slice_h == 0 || span_w == 0 {
+        return;
+    }
+
+    // Inside any real tile (even through the thickest vertical stroke of a double-digit
+    // glyph like 10/12/13), the lower tile body + top rim stay >=14% cream, while blue
+    // felt gaps between distinct sets drop to ~0% cream.
+    let col_thresh = ((slice_h as f32) * 0.14).ceil().max(3.0) as usize;
+    let mut active = vec![false; span_w];
+    for (dx, slot) in active.iter_mut().enumerate() {
+        let x = x0 as usize + dx;
+        let mut cream = 0usize;
+        for y in (sy0 as usize)..(sy1 as usize) {
+            if mask[y * img_w + x] != 0 {
+                cream += 1;
+            }
+        }
+        *slot = cream >= col_thresh;
+    }
+
+    // Bridge tiny 1-2px vertical dips (e.g. a narrow dark seam between adjacent tiles)
+    // while keeping genuine felt gaps between separate sets cleanly split.
+    let mut i = 0usize;
+    while i < span_w {
+        if !active[i] {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < span_w && active[j] {
+            j += 1;
+        }
+        if j + 1 < span_w && active[j + 1] {
+            active[j] = true;
+        } else if j + 2 < span_w && active[j + 2] {
+            active[j] = true;
+            active[j + 1] = true;
+        }
+        i = j;
+    }
+
+    let mut cur = 0usize;
+    while cur < span_w {
+        if !active[cur] {
+            cur += 1;
+            continue;
+        }
+        let start = cur;
+        while cur < span_w && active[cur] {
+            cur += 1;
+        }
+        let bw = (cur - start) as u32;
+        if bw < min_tile_w {
+            continue;
+        }
+        let bx = x0 + start as u32;
+        let bx1 = bx + bw;
+
+        // Tighten vertical bounds within [sy0..sy1) to rows with cream inside [bx..bx1)
+        let row_thresh = ((bw as f32) * 0.25).ceil().max(2.0) as usize;
+        let mut ty0 = sy0;
+        while ty0 < sy1 {
+            let row = (ty0 as usize) * img_w;
+            let cnt = ((bx as usize)..(bx1 as usize))
+                .filter(|&x| mask[row + x] != 0)
+                .count();
+            if cnt >= row_thresh {
+                break;
+            }
+            ty0 += 1;
+        }
+        let mut ty1 = sy1;
+        while ty1 > ty0 {
+            let row = ((ty1 - 1) as usize) * img_w;
+            let cnt = ((bx as usize)..(bx1 as usize))
+                .filter(|&x| mask[row + x] != 0)
+                .count();
+            if cnt >= row_thresh {
+                break;
+            }
+            ty1 -= 1;
+        }
+
+        let bh = ty1.saturating_sub(ty0);
+        if bh >= min_tile_h {
+            out.push(BBox {
+                x: bx,
+                y: ty0,
+                w: bw,
+                h: bh,
+            });
+        }
     }
 }
 

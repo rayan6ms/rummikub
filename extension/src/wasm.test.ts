@@ -55,6 +55,21 @@ describe("rummikub WASM strategy + vision bindings", () => {
     expect(endgame.playable).toBe(true);
     expect(endgame.plans[0].kind).toBe("max_points");
     expect(endgame.plans[0].solution.jokers_played).toBe(1);
+
+    // Smart mode also advises drawing instead of burning a Joker for 0 real tiles
+    const drawRack = ["0_K", "1_B", "11_Y"].map((s) => parseTileCode(s)!);
+    const smartDraw = recommend_only(
+      tableSets,
+      drawRack,
+      "smart",
+    ) as StrategicAdvice;
+    expect(smartDraw.playable).toBe(true);
+    expect(smartDraw.headline).toBe("Hold Joker — draw a tile");
+    expect(smartDraw.plans[0].kind).toBe("hold_joker");
+    expect(smartDraw.plans[0].solution.playable).toBe(false);
+    expect(smartDraw.plans[0].move_plan.total_drags).toBe(0);
+    expect(smartDraw.plans[1].kind).toBe("use_joker");
+    expect(smartDraw.plans[1].solution.tiles_played).toBe(1);
   });
 
   it("enforces exact 30-point initial meld including joker face value and compiles CreateSet steps", () => {
@@ -187,7 +202,8 @@ describe("rummikub WASM strategy + vision bindings", () => {
     expect(full.advice.playable).toBe(true);
     expect(full.advice.plans[0].kind).toBe("win");
     expect(full.advice.plans[0].solution.tiles_played).toBe(3);
-    expect(full.advice.plans[0].move_plan.steps.length).toBeGreaterThanOrEqual(5);
+    expect(full.advice.plans[0].move_plan.steps.length).toBe(7);
+    expect(full.advice.plans[0].move_plan.total_drags).toBe(12);
 
     // Topological ordering eliminates ALL temporary felt parking on game.png!
     const winPlan = full.advice.plans[0];

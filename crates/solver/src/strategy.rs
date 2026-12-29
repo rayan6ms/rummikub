@@ -310,20 +310,30 @@ pub fn recommend_strategies(
         }
     } else {
         // Smart mode:
-        // Don't waste a rack joker unless it unlocks at least 2 extra tiles over holding it!
-        let should_hold_joker = hold_joker_sol.as_ref().is_some_and(|hj| {
-            full_tiles.tiles_played.saturating_sub(hj.tiles_played) <= 1
+        // 1) If a Joker-free move exists, hold rack Joker(s) unless spending them unlocks
+        //    strictly more than `jokers_played` total tiles (i.e. >= 1 extra real tile per Joker).
+        // 2) If NO Joker-free move exists, don't burn a rack Joker in Smart mode just to
+        //    dump 0-1 real tiles (e.g. handing opponents a free Joker on the table): recommend
+        //    drawing & holding the Joker first, with "Spend Joker" as a 1-click alternate tab.
+        let should_hold_with_play = hold_joker_sol.as_ref().is_some_and(|hj| {
+            full_tiles.tiles_played.saturating_sub(hj.tiles_played) <= full_tiles.jokers_played
         });
+        let real_tiles_with_joker = full_tiles
+            .tiles_played
+            .saturating_sub(full_tiles.jokers_played);
+        let should_draw_to_hold_joker =
+            hold_joker_sol.is_none() && full_tiles.jokers_played > 0 && real_tiles_with_joker < 2;
 
-        if should_hold_joker {
+        if should_hold_with_play {
             let hj = hold_joker_sol.unwrap();
             let extra = full_tiles.tiles_played - hj.tiles_played;
             plans.push(make_plan(
                 PlanKind::HoldJoker,
                 format!("Hold Joker ({})", hj.tiles_played),
                 format!(
-                    "Saves your Joker — spending it only gains {} tile",
-                    extra
+                    "Saves your Joker — spending it only gains {} tile{}",
+                    extra,
+                    plural(extra)
                 ),
                 table_sets,
                 hj,
@@ -332,8 +342,36 @@ pub fn recommend_strategies(
                 PlanKind::UseJoker,
                 format!("Spend Joker ({})", full_tiles.tiles_played),
                 format!(
-                    "Plays {} tiles ({} pts) by using a Joker",
-                    full_tiles.tiles_played, full_tiles.points_played
+                    "Plays {} tile{} ({} pts) by using a Joker",
+                    full_tiles.tiles_played,
+                    plural(full_tiles.tiles_played),
+                    full_tiles.points_played
+                ),
+                table_sets,
+                full_tiles.clone(),
+            ));
+        } else if should_draw_to_hold_joker {
+            let draw_sol = crate::unplayable_result(table_sets, rack);
+            let draw_reason = if real_tiles_with_joker == 0 {
+                "Don't hand opponents a free Joker — draw instead".to_string()
+            } else {
+                "Saves your Joker — spending it only plays 1 real tile".to_string()
+            };
+            plans.push(make_plan(
+                PlanKind::HoldJoker,
+                "Hold Joker (Draw)",
+                draw_reason,
+                table_sets,
+                draw_sol,
+            ));
+            plans.push(make_plan(
+                PlanKind::UseJoker,
+                format!("Spend Joker ({})", full_tiles.tiles_played),
+                format!(
+                    "Plays {} tile{} ({} pts) by using a Joker",
+                    full_tiles.tiles_played,
+                    plural(full_tiles.tiles_played),
+                    full_tiles.points_played
                 ),
                 table_sets,
                 full_tiles.clone(),
@@ -344,8 +382,10 @@ pub fn recommend_strategies(
                 format!("Best ({} tile{})", full_tiles.tiles_played, plural(full_tiles.tiles_played)),
                 if full_tiles.jokers_played > 0 {
                     format!(
-                        "Worth spending Joker: plays {} tiles ({} pts)",
-                        full_tiles.tiles_played, full_tiles.points_played
+                        "Worth spending Joker: plays {} tile{} ({} pts)",
+                        full_tiles.tiles_played,
+                        plural(full_tiles.tiles_played),
+                        full_tiles.points_played
                     )
                 } else {
                     format!(
@@ -373,19 +413,23 @@ pub fn recommend_strategies(
             }
         }
 
-        // Offer Max Points if it sheds >= 8 more deadwood points than our primary plan
-        let primary_deadwood = plans[0].rack_after.deadwood_points;
+        // Offer Max Points if it sheds >= 8 more deadwood points than our primary playable plan
+        let baseline_deadwood = if plans[0].solution.playable {
+            plans[0].rack_after.deadwood_points
+        } else {
+            evaluate_rack(&full_tiles.remaining_rack).deadwood_points
+        };
         let max_pts_deadwood = evaluate_rack(&max_pts_sol.remaining_rack).deadwood_points;
         if max_pts_sol.playable
             && !plans.iter().any(|p| same_move(&p.solution, &max_pts_sol))
-            && max_pts_deadwood + 8 <= primary_deadwood
+            && max_pts_deadwood + 8 <= baseline_deadwood
         {
             plans.push(make_plan(
                 PlanKind::MaxPoints,
                 format!("Shed {} pts", rack_now.deadwood_points.saturating_sub(max_pts_deadwood)),
                 format!(
                     "Leaves {} fewer deadwood pts ({} tiles)",
-                    primary_deadwood - max_pts_deadwood,
+                    baseline_deadwood - max_pts_deadwood,
                     max_pts_sol.tiles_played
                 ),
                 table_sets,
@@ -427,6 +471,7 @@ pub fn recommend_strategies(
 
     let primary = &plans[0];
     let headline = match primary.kind {
+        PlanKind::HoldJoker if !primary.solution.playable => "Hold Joker — draw a tile".to_string(),
         PlanKind::HoldJoker => format!(
             "Hold Joker — play {} tile{}",
             primary.solution.tiles_played,
@@ -449,6 +494,10 @@ pub fn recommend_strategies(
     };
 
     let tip = match primary.kind {
+        PlanKind::HoldJoker if !primary.solution.playable => format!(
+            "{} · {} pts in hand",
+            primary.reason, primary.rack_after.deadwood_points
+        ),
         PlanKind::BestPlay => {
             if primary.solution.jokers_played > 0 {
                 format!(
