@@ -4,7 +4,7 @@ import {
   resolveEffectiveModeTransition,
 } from "./board-patch";
 import { isStepCompletedOnLiveBoard } from "./step-tracker";
-import { parseTileCode, tileCode } from "./types";
+import { isUncertainTile, parseTileCode, tileCode } from "./types";
 import type { BoardDetection, DetectedTile, StrategyPlan } from "./types";
 
 function dt(code: string, x: number, y: number, w = 36, h = 50): DetectedTile {
@@ -230,5 +230,15 @@ describe("board patching & mode transitions", () => {
     });
     expect(nextTurnRes.mode).toBe("smart");
     expect(nextTurnRes.resetManualPick).toBe(true);
+  });
+
+  it("flags low-confidence or tight-margin tiles as uncertain without flagging healed high-conf tiles", () => {
+    expect(isUncertainTile(dt("6_R", 0, 0))).toBe(false);
+    expect(isUncertainTile({ ...dt("6_R", 0, 0), confidence: 0.71, margin: 0.15 })).toBe(true);
+    expect(isUncertainTile({ ...dt("6_R", 0, 0), confidence: 0.91, margin: 0.03 })).toBe(true);
+    // Grammar-healed table tile (margin === 0) with strong confidence stays calm
+    expect(isUncertainTile({ ...dt("6_R", 0, 0), confidence: 0.85, margin: 0 })).toBe(false);
+    // Manually patched tile (confidence === 1, margin === 1) stays calm
+    expect(isUncertainTile({ ...dt("6_R", 0, 0), confidence: 1, margin: 1 })).toBe(false);
   });
 });

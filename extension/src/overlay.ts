@@ -5,7 +5,7 @@ import {
   isTransferFromParked,
 } from "./step-tracker";
 import type { PlanProvenance } from "./step-tracker";
-import { isValidTileSet, setLetter, tileCode } from "./types";
+import { isUncertainTile, isValidTileSet, setLetter, tileCode } from "./types";
 import type {
   BBox,
   BoardDetection,
@@ -1568,13 +1568,13 @@ export class CanvasOverlay {
         drawHit(
           dt,
           { zone: "table", setIdx, tileIdx },
-          setInvalid || dt.confidence < 0.75,
+          setInvalid || isUncertainTile(dt),
         );
       });
     });
 
     det.rack_tiles.forEach((dt, tileIdx) => {
-      drawHit(dt, { zone: "rack", setIdx: 0, tileIdx }, dt.confidence < 0.75);
+      drawHit(dt, { zone: "rack", setIdx: 0, tileIdx }, isUncertainTile(dt));
     });
   }
 
@@ -1630,7 +1630,7 @@ export class CanvasOverlay {
       "font-family": "ui-monospace, monospace",
       "font-size": "10.5",
       "font-weight": "700",
-      fill: t.confidence < 0.75 ? "#fbbf24" : "#f8fafc",
+      fill: isUncertainTile(t) ? "#fbbf24" : "#f8fafc",
     });
     txt.textContent = label;
     this.svg.appendChild(txt);

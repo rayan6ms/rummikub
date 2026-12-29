@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:wasm": "cd .. && cargo build --profile wasm-release --target wasm32-unknown-unknown -p rummikub-wasm && wasm-bindgen --target web --out-dir extension/src/wasm-pkg target/wasm32-unknown-unknown/wasm-release/rummikub_wasm.wasm",
+    "build:wasm": "cd .. && RUSTFLAGS=\"-C target-feature=+simd128\" cargo build --profile wasm-release --target wasm32-unknown-unknown -p rummikub-wasm && wasm-bindgen --target web --out-dir extension/src/wasm-pkg target/wasm32-unknown-unknown/wasm-release/rummikub_wasm.wasm",
     "build": "bun run scripts/build.ts",
     "build:all": "bun run build:wasm && bun run build",
     "lint": "oxlint src scripts",

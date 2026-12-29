@@ -20,6 +20,7 @@ import {
 } from "./step-tracker";
 import type { PlanProvenance } from "./step-tracker";
 import {
+  isUncertainTile,
   isValidTileSet,
   parseTileCode,
   setLetter,
@@ -1465,7 +1466,7 @@ export class SolverHud {
           return true;
         }
         const origSet = this.lastAnalysis?.detection.table_sets[setIdx];
-        if (origSet && origSet.tiles.some((dt) => dt.confidence < 0.75)) {
+        if (origSet && origSet.tiles.some((dt) => isUncertainTile(dt))) {
           return true;
         }
         return false;

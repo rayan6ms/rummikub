@@ -222,135 +222,99 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
     //    (robust even when row 1 of the rack is 100% packed with cream tiles)
     let rack_top_y = detect_rack_top_y(rgba, w, h);
 
-    // 2. Build cream tile body mask inside the playable region (excluding extreme left/right HUD margins)
-    let x_min = (w as f32 * 0.095) as usize;
-    let x_max = (w as f32 * 0.895) as usize;
+    // 2 + 3. Single-pass row-major cream tile mask + vertical column-run opening.
+    //        Uses widget-aware left/right bounds (masking out left avatars and right sort/draw
+    //        buttons while keeping open edge felt playable) and maintains per-column run lengths
+    //        in L1 cache so thin horizontal highlights (e.g. wood rack shelf groove) are erased
+    //        without a cache-thrashing column-major pass.
     let y_min = (h as f32 * 0.02) as usize;
     let y_max = (h as f32 * 0.99) as usize;
+    let min_vrun = ((h as f32) * 0.016).round().max(5.0) as usize;
 
     let mut mask = vec![0u8; w * h];
+    let mut col_run = vec![0u16; w];
+    let mut prev_rx0 = w;
+    let mut prev_rx1 = 0usize;
+
     for y in y_min..y_max {
+        let (rx0, rx1) = playable_row_x_bounds(y, w, h);
+        // Flush any columns that just moved outside the playable x-span on widget transitions
+        if prev_rx0 < rx0 {
+            for x in prev_rx0..rx0.min(prev_rx1) {
+                let run = col_run[x] as usize;
+                if run > 0 {
+                    if run < min_vrun {
+                        for k in 1..=run {
+                            mask[(y - k) * w + x] = 0;
+                        }
+                    }
+                    col_run[x] = 0;
+                }
+            }
+        }
+        if prev_rx1 > rx1 {
+            for x in rx1.max(prev_rx0)..prev_rx1 {
+                let run = col_run[x] as usize;
+                if run > 0 {
+                    if run < min_vrun {
+                        for k in 1..=run {
+                            mask[(y - k) * w + x] = 0;
+                        }
+                    }
+                    col_run[x] = 0;
+                }
+            }
+        }
+        prev_rx0 = rx0;
+        prev_rx1 = rx1;
+
         let row = y * w;
-        for x in x_min..x_max {
+        for x in rx0..rx1 {
             let off = (row + x) * 4;
             if is_cream_tile_rgb(rgba[off], rgba[off + 1], rgba[off + 2]) {
                 mask[row + x] = 1;
-            }
-        }
-    }
-
-    // 3. Vertical column-run opening: erase thin horizontal highlights (like the wood rack groove!)
-    //    while keeping full-height tile bodies intact, including zoomed-out late-game boards.
-    let min_vrun = ((h as f32) * 0.016).round().max(5.0) as usize;
-    for x in x_min..x_max {
-        let mut y = y_min;
-        while y < y_max {
-            if mask[y * w + x] == 0 {
-                y += 1;
-                continue;
-            }
-            let start = y;
-            while y < y_max && mask[y * w + x] != 0 {
-                y += 1;
-            }
-            if y - start < min_vrun {
-                for ky in start..y {
-                    mask[ky * w + x] = 0;
+                col_run[x] = col_run[x].saturating_add(1);
+            } else {
+                let run = col_run[x] as usize;
+                if run > 0 {
+                    if run < min_vrun {
+                        for k in 1..=run {
+                            mask[(y - k) * w + x] = 0;
+                        }
+                    }
+                    col_run[x] = 0;
                 }
             }
         }
     }
+    // Flush trailing short vertical runs at y_max
+    for (x, &run_u16) in col_run.iter().enumerate() {
+        let run = run_u16 as usize;
+        if run > 0 && run < min_vrun {
+            for k in 1..=run {
+                mask[(y_max - k) * w + x] = 0;
+            }
+        }
+    }
 
-    // 4. Connected components (4-connected flood fill, marking visited in-place as 2)
-    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(1024);
-    let mut raw_boxes: Vec<(BBox, usize)> = Vec::new();
-
+    // 4. Connected components via scanline horizontal-run union-find (4-connected).
+    //    Bit-for-bit identical bounding boxes and areas to pixel flood-fill, with ~40× fewer
+    //    elements and sequential memory access.
     let min_tile_h = ((h as f32) * 0.042).max(18.0) as u32;
     let max_single_h = ((h as f32) * 0.165).max(58.0) as u32;
     let max_blob_h = ((h as f32) * 0.34).max(120.0) as u32;
     let min_tile_w = ((min_tile_h as f32) * 0.45) as u32;
 
-    for y in y_min..y_max {
-        for x in x_min..x_max {
-            let idx = y * w + x;
-            if mask[idx] != 1 {
-                continue;
-            }
-            mask[idx] = 2;
-            stack.clear();
-            stack.push((x, y));
-
-            let mut bx0 = x;
-            let mut bx1 = x;
-            let mut by0 = y;
-            let mut by1 = y;
-            let mut area = 0usize;
-
-            while let Some((cx, cy)) = stack.pop() {
-                area += 1;
-                if cx < bx0 {
-                    bx0 = cx;
-                }
-                if cx > bx1 {
-                    bx1 = cx;
-                }
-                if cy < by0 {
-                    by0 = cy;
-                }
-                if cy > by1 {
-                    by1 = cy;
-                }
-
-                if cx > x_min {
-                    let ni = cy * w + (cx - 1);
-                    if mask[ni] == 1 {
-                        mask[ni] = 2;
-                        stack.push((cx - 1, cy));
-                    }
-                }
-                if cx + 1 < x_max {
-                    let ni = cy * w + (cx + 1);
-                    if mask[ni] == 1 {
-                        mask[ni] = 2;
-                        stack.push((cx + 1, cy));
-                    }
-                }
-                if cy > y_min {
-                    let ni = (cy - 1) * w + cx;
-                    if mask[ni] == 1 {
-                        mask[ni] = 2;
-                        stack.push((cx, cy - 1));
-                    }
-                }
-                if cy + 1 < y_max {
-                    let ni = (cy + 1) * w + cx;
-                    if mask[ni] == 1 {
-                        mask[ni] = 2;
-                        stack.push((cx, cy + 1));
-                    }
-                }
-            }
-
-            let bw = (bx1 - bx0 + 1) as u32;
-            let bh = (by1 - by0 + 1) as u32;
-            if bh < min_tile_h || bh > max_blob_h || bw < min_tile_w {
-                continue;
-            }
-            let fill = (area as f32) / ((bw as f32) * (bh as f32));
-            if fill < 0.35 {
-                continue;
-            }
-            raw_boxes.push((
-                BBox {
-                    x: bx0 as u32,
-                    y: by0 as u32,
-                    w: bw,
-                    h: bh,
-                },
-                area,
-            ));
-        }
-    }
+    let raw_boxes = connected_components_runs(
+        &mask,
+        w,
+        h,
+        y_min,
+        y_max,
+        min_tile_w,
+        min_tile_h,
+        max_blob_h,
+    );
 
     // 5a. Measure live single-tile height & aspect ratio separately for table vs rack
     //     so larger rack tiles never skew table strip counts or multi-row thresholds.
@@ -521,6 +485,193 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
         rack_tiles,
         warnings,
     }
+}
+
+/// Widget-aware horizontal playable bounds for row `y`: excludes left opponent/local avatars
+/// and right collapse/sort/draw buttons while keeping open left/right felt strips playable.
+#[inline]
+fn playable_row_x_bounds(y: usize, w: usize, h: usize) -> (usize, usize) {
+    let yn = (y * 1000) / h.max(1);
+    let left_widget = yn < 255 || (360..600).contains(&yn) || yn >= 735;
+    let right_widget = yn < 90 || (220..545).contains(&yn) || yn >= 585;
+
+    let x0 = if left_widget {
+        (w * 115) / 1000
+    } else {
+        (w * 30) / 1000
+    };
+    let x1 = if right_widget {
+        (w * 885) / 1000
+    } else {
+        (w * 965) / 1000
+    };
+    (x0.min(w), x1.min(w))
+}
+
+#[derive(Clone, Copy)]
+struct ScanRun {
+    x0: u32,
+    x1: u32,
+    node: u32,
+}
+
+struct CompNode {
+    parent: u32,
+    bx0: u32,
+    bx1: u32,
+    by0: u32,
+    by1: u32,
+    area: u32,
+}
+
+#[inline]
+fn uf_find(nodes: &mut [CompNode], mut x: u32) -> u32 {
+    while nodes[x as usize].parent != x {
+        let p = nodes[x as usize].parent;
+        let gp = nodes[p as usize].parent;
+        nodes[x as usize].parent = gp;
+        x = gp;
+    }
+    x
+}
+
+#[inline]
+fn uf_union(nodes: &mut [CompNode], a: u32, b: u32) -> u32 {
+    let ra = uf_find(nodes, a);
+    let rb = uf_find(nodes, b);
+    if ra == rb {
+        return ra;
+    }
+    let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) };
+    let d_bx0 = nodes[drop as usize].bx0;
+    let d_bx1 = nodes[drop as usize].bx1;
+    let d_by0 = nodes[drop as usize].by0;
+    let d_by1 = nodes[drop as usize].by1;
+    let d_area = nodes[drop as usize].area;
+
+    let k = &mut nodes[keep as usize];
+    k.bx0 = k.bx0.min(d_bx0);
+    k.bx1 = k.bx1.max(d_bx1);
+    k.by0 = k.by0.min(d_by0);
+    k.by1 = k.by1.max(d_by1);
+    k.area = k.area.saturating_add(d_area);
+    nodes[drop as usize].parent = keep;
+    keep
+}
+
+/// 4-connected component extraction via horizontal scanline runs + union-find.
+#[allow(clippy::too_many_arguments)]
+fn connected_components_runs(
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    y_min: usize,
+    y_max: usize,
+    min_tile_w: u32,
+    min_tile_h: u32,
+    max_blob_h: u32,
+) -> Vec<(BBox, usize)> {
+    let mut nodes: Vec<CompNode> = Vec::with_capacity(2048);
+    let mut prev_runs: Vec<ScanRun> = Vec::with_capacity(64);
+    let mut cur_runs: Vec<ScanRun> = Vec::with_capacity(64);
+
+    for y in y_min..y_max {
+        cur_runs.clear();
+        let (rx0, rx1) = playable_row_x_bounds(y, w, h);
+        let row = y * w;
+        let mut x = rx0;
+        let mut p = 0usize;
+
+        while x < rx1 {
+            if mask[row + x] == 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            x += 1;
+            while x < rx1 && mask[row + x] != 0 {
+                x += 1;
+            }
+            let x0 = start as u32;
+            let x1 = x as u32;
+            let y32 = y as u32;
+
+            // Advance `p` past previous-row runs strictly to the left of `x0`
+            while p < prev_runs.len() && prev_runs[p].x1 <= x0 {
+                p += 1;
+            }
+
+            // Merge with all overlapping runs on row `y - 1` (4-connected: px0 < x1 && px1 > x0)
+            let mut root: Option<u32> = None;
+            let mut q = p;
+            while q < prev_runs.len() && prev_runs[q].x0 < x1 {
+                let pr_root = uf_find(&mut nodes, prev_runs[q].node);
+                root = Some(match root {
+                    None => pr_root,
+                    Some(r) => uf_union(&mut nodes, r, pr_root),
+                });
+                if prev_runs[q].x1 <= x1 {
+                    p = q + 1;
+                }
+                q += 1;
+            }
+
+            let node_id = if let Some(r) = root {
+                let n = &mut nodes[r as usize];
+                n.bx0 = n.bx0.min(x0);
+                n.bx1 = n.bx1.max(x1 - 1);
+                n.by1 = n.by1.max(y32);
+                n.area = n.area.saturating_add(x1 - x0);
+                r
+            } else {
+                let id = nodes.len() as u32;
+                nodes.push(CompNode {
+                    parent: id,
+                    bx0: x0,
+                    bx1: x1 - 1,
+                    by0: y32,
+                    by1: y32,
+                    area: x1 - x0,
+                });
+                id
+            };
+
+            cur_runs.push(ScanRun {
+                x0,
+                x1,
+                node: node_id,
+            });
+        }
+
+        std::mem::swap(&mut prev_runs, &mut cur_runs);
+    }
+
+    let mut raw_boxes: Vec<(BBox, usize)> = Vec::with_capacity(96);
+    for (idx, n) in nodes.iter().enumerate() {
+        if n.parent as usize != idx {
+            continue;
+        }
+        let bw = n.bx1 - n.bx0 + 1;
+        let bh = n.by1 - n.by0 + 1;
+        if bh < min_tile_h || bh > max_blob_h || bw < min_tile_w {
+            continue;
+        }
+        let area = n.area as usize;
+        let fill = (area as f32) / ((bw as f32) * (bh as f32));
+        if fill < 0.35 {
+            continue;
+        }
+        raw_boxes.push((
+            BBox {
+                x: n.bx0,
+                y: n.by0,
+                w: bw,
+                h: bh,
+            },
+            area,
+        ));
+    }
+    raw_boxes
 }
 
 #[inline]

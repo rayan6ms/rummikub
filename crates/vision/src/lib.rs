@@ -139,7 +139,8 @@ mod tests {
         let base_rack: Vec<String> = baseline.rack_tiles.iter().map(|t| t.tile.code()).collect();
 
         for (rw, rh) in [
-            (640u32, 360u32),
+            (480u32, 270u32),
+            (640, 360),
             (768, 432),
             (854, 480),
             (900, 506),
@@ -273,6 +274,53 @@ mod tests {
                 vec!["7_K", "8_K", "9_K"],
             ]
         );
+    }
+
+    #[test]
+    fn preserves_clipped_double_digit_ones_and_detects_edge_felt_tiles() {
+        let root = workspace_root();
+
+        // Tight left crop touching the `1` in 10/11/12/13 must not be erased by seam cleanup
+        for code in ["10_R", "11_B", "12_K", "13_Y", "13_R", "12_B"] {
+            let spr = image::open(root.join(format!("fixtures/tiles/{code}.png")))
+                .unwrap()
+                .to_rgba8();
+            let (sw, sh) = spr.dimensions();
+            let expected = Tile::parse(code).unwrap();
+            let cls = classify_tile(spr.as_raw(), sw, 3, 0, sw - 3, sh)
+                .unwrap_or_else(|| panic!("no classification for clipped {code}"));
+            assert_eq!(
+                cls.tile, expected,
+                "clipped {code} misread as {:?} (conf={:.3}, margin={:.3})",
+                cls.tile, cls.confidence, cls.margin
+            );
+        }
+
+        // Tiles placed in open left edge felt (x=42..84, left of legacy 0.095*w=106 cutoff)
+        // must be detected cleanly without triggering false positives on avatars/buttons.
+        let orig = image::open(root.join("fixtures/game.png"))
+            .unwrap()
+            .to_rgba8();
+        let (w, h) = orig.dimensions();
+        let base_det = detect_board(orig.as_raw(), w, h);
+        let b0 = base_det.table_sets[0].bbox;
+        let s0 = image::imageops::crop_imm(&orig, b0.x, b0.y, b0.w, b0.h).to_image();
+
+        let mut edge_canvas = orig.clone();
+        for y in 0..465u32 {
+            for x in 140..990u32 {
+                edge_canvas.put_pixel(x, y, image::Rgba([15, 55, 118, 255]));
+            }
+        }
+        image::imageops::overlay(&mut edge_canvas, &s0, 42, 170);
+        let det = detect_board(edge_canvas.as_raw(), w, h);
+        let got: Vec<Vec<String>> = det
+            .table_sets
+            .iter()
+            .map(|s| s.tiles.iter().map(|t| t.tile.code()).collect())
+            .collect();
+        assert_eq!(got, vec![vec!["1_B", "1_Y", "1_R"]]);
+        assert!(det.warnings.is_empty(), "unexpected warnings: {:?}", det.warnings);
     }
 
     #[test]

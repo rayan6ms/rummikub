@@ -250,3 +250,12 @@ export function isValidTileSet(tiles: readonly Tile[]): boolean {
   // Total run length must fit inside 1..13
   return tiles.length <= 13;
 }
+
+/**
+ * Flags a detected tile as uncertain when raw NCC confidence is low OR when the
+ * top-2 separation margin is razor-thin (e.g. borderline 6 vs 8 on a rack tile).
+ * Grammar-healed table tiles (`margin === 0`) are only flagged if confidence < 0.75.
+ */
+export function isUncertainTile(dt: DetectedTile): boolean {
+  return dt.confidence < 0.75 || (dt.margin > 0 && dt.margin < 0.05);
+}

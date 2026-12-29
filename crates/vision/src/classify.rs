@@ -145,6 +145,7 @@ pub fn extract_glyph_vector_with_scratch(
     }
     clear_border_seams(
         &mut scratch.ink_mask,
+        &scratch.rgb_buf,
         cw,
         ch,
         &mut scratch.visited,
@@ -322,6 +323,22 @@ pub fn classify_tile_with_scratch(
     }
     scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
+    // Discriminative pairwise refinement for tight top-2 digit races (e.g. 6 vs 8,
+    // 5 vs 6, 3 vs 8, 12 vs 13): evaluate localized contrast strictly on the pixels
+    // where the two templates strongly disagree so shared-contour anti-aliasing cannot
+    // drown out the distinguishing gap.
+    let mut effective_margin = scores[0].1 - scores[1].1;
+    if effective_margin < 0.12 && scores[0].0 != 0 && scores[1].0 != 0 {
+        let pc = pairwise_contrast(&vec, scores[0].0, scores[1].0);
+        let blended = effective_margin + 0.18 * pc;
+        if blended < 0.0 {
+            scores.swap(0, 1);
+            effective_margin = (-blended).max(0.0);
+        } else {
+            effective_margin = blended.max(effective_margin);
+        }
+    }
+
     let make_tile = |num: usize| -> Tile {
         if num == 0 {
             let jc = match color {
@@ -344,12 +361,79 @@ pub fn classify_tile_with_scratch(
     Some(Classification {
         tile: make_tile(best_num),
         confidence: best_score,
-        margin: best_score - second_score,
+        margin: effective_margin,
         alternatives: [
             (make_tile(second_num), second_score),
             (make_tile(third_num), third_score),
         ],
     })
+}
+
+/// Signed discriminative contrast on pixels where templates `a` and `b` strongly disagree
+/// (`|T_a - T_b| >= 0.045`), aligned on their shared contour over `(-1..=1)^2`.
+/// Positive favors `a`, negative favors `b`, roughly in `[-1, +1]`.
+fn pairwise_contrast(vec: &[f32; TEMPLATE_LEN], a: usize, b: usize) -> f32 {
+    let ta = &GLYPH_TEMPLATES[a];
+    let tb = &GLYPH_TEMPLATES[b];
+    let mut best_dx = 0i32;
+    let mut best_dy = 0i32;
+    let mut best_shared = f32::NEG_INFINITY;
+
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let s = shifted_dot(vec, ta, dx, dy) + shifted_dot(vec, tb, dx, dy);
+            if s > best_shared {
+                best_shared = s;
+                best_dx = dx;
+                best_dy = dy;
+            }
+        }
+    }
+
+    let y_start = (-best_dy).max(0) as usize;
+    let y_end = (TEMPLATE_SIZE as i32 - best_dy).min(TEMPLATE_SIZE as i32) as usize;
+    let x_start = (-best_dx).max(0) as usize;
+    let x_end = (TEMPLATE_SIZE as i32 - best_dx).min(TEMPLATE_SIZE as i32) as usize;
+
+    let mut num = 0.0f32;
+    let mut den = 0.0f32;
+    for y in y_start..y_end {
+        let vrow = ((y as i32 + best_dy) as usize) * TEMPLATE_SIZE;
+        let trow = y * TEMPLATE_SIZE;
+        for x in x_start..x_end {
+            let ti = trow + x;
+            let diff = ta[ti] - tb[ti];
+            if diff.abs() < 0.045 {
+                continue;
+            }
+            let vi = vec[vrow + (x as i32 + best_dx) as usize];
+            num += diff * vi;
+            den += diff.abs() * ta[ti].abs().max(tb[ti].abs());
+        }
+    }
+    if den < 1e-4 {
+        0.0
+    } else {
+        (num / den).clamp(-1.0, 1.0)
+    }
+}
+
+#[inline]
+fn shifted_dot(vec: &[f32; TEMPLATE_LEN], tmpl: &[f32; TEMPLATE_LEN], dx: i32, dy: i32) -> f32 {
+    let y_start = (-dy).max(0) as usize;
+    let y_end = (TEMPLATE_SIZE as i32 - dy).min(TEMPLATE_SIZE as i32) as usize;
+    let x_start = (-dx).max(0) as usize;
+    let x_end = (TEMPLATE_SIZE as i32 - dx).min(TEMPLATE_SIZE as i32) as usize;
+
+    let mut sum = 0.0f32;
+    for y in y_start..y_end {
+        let vrow = ((y as i32 + dy) as usize) * TEMPLATE_SIZE;
+        let trow = y * TEMPLATE_SIZE;
+        for x in x_start..x_end {
+            sum += vec[vrow + (x as i32 + dx) as usize] * tmpl[trow + x];
+        }
+    }
+    sum
 }
 
 #[inline]
@@ -380,19 +464,7 @@ fn best_shifted_ncc(
         (1, 1),
     ];
     for (dx, dy) in SHIFTS {
-        let y_start = (-dy).max(0) as usize;
-        let y_end = (TEMPLATE_SIZE as i32 - dy).min(TEMPLATE_SIZE as i32) as usize;
-        let x_start = (-dx).max(0) as usize;
-        let x_end = (TEMPLATE_SIZE as i32 - dx).min(TEMPLATE_SIZE as i32) as usize;
-
-        let mut sum = 0.0f32;
-        for y in y_start..y_end {
-            let vrow = ((y as i32 + dy) as usize) * TEMPLATE_SIZE;
-            let trow = y * TEMPLATE_SIZE;
-            for x in x_start..x_end {
-                sum += vec[vrow + (x as i32 + dx) as usize] * tmpl[trow + x];
-            }
-        }
+        let sum = shifted_dot(vec, tmpl, dx, dy);
         if sum > best {
             best = sum;
         }
@@ -448,9 +520,12 @@ fn blur_3x3_norm(v: &[f32; TEMPLATE_LEN]) -> [f32; TEMPLATE_LEN] {
 
 /// Remove any thin border-hugging seam component (e.g. a 1-4px strip of blue felt
 /// or tile-bevel shadow along an outer edge) while preserving wide centered glyphs
-/// like the Joker's circular outline.
+/// like the Joker's circular outline AND vertically interior digit strokes (such as
+/// the `1` in `10`/`11`/`12`/`13`) if a tight crop happens to touch the left/right edge.
+#[allow(clippy::too_many_arguments)]
 fn clear_border_seams(
     mask: &mut [u8],
+    rgb_buf: &[(f32, f32, f32)],
     cw: usize,
     ch: usize,
     visited: &mut Vec<u8>,
@@ -459,6 +534,33 @@ fn clear_border_seams(
 ) {
     visited.clear();
     visited.resize(cw * ch, 0);
+
+    // Precompute mean RGB of strictly interior ink pixels (x in 2..cw-2, y in 2..ch-2)
+    // so we can distinguish genuine digit ink touching a tight crop edge from bevel shadows/felt.
+    let mut int_r = 0.0f32;
+    let mut int_g = 0.0f32;
+    let mut int_b = 0.0f32;
+    let mut int_n = 0usize;
+    if cw > 4 && ch > 4 {
+        for y in 2..(ch - 2) {
+            let row = y * cw;
+            for x in 2..(cw - 2) {
+                let idx = row + x;
+                if mask[idx] != 0 {
+                    let (r, g, b) = rgb_buf[idx];
+                    int_r += r;
+                    int_g += g;
+                    int_b += b;
+                    int_n += 1;
+                }
+            }
+        }
+    }
+    let interior_rgb = if int_n >= 4 {
+        Some((int_r / int_n as f32, int_g / int_n as f32, int_b / int_n as f32))
+    } else {
+        None
+    };
 
     for y in 0..ch {
         for x in 0..cw {
@@ -502,7 +604,33 @@ fn clear_border_seams(
             // Thin vertical edge strip along left/right edge, or thin horizontal strip along top/bottom
             let is_thin_lr = (bx0 == 0 || bx1 + 1 == cw) && bw <= (cw / 5).max(3);
             let is_thin_tb = (by0 == 0 || by1 + 1 == ch) && bh <= (ch / 5).max(3);
-            if is_thin_lr || is_thin_tb {
+
+            // Protect a clipped left/right digit stroke (e.g. `1` in `10`..`13`) that sits
+            // vertically inside the tile body and shares the interior digit's ink color.
+            let is_clipped_digit_stroke = is_thin_lr
+                && !is_thin_tb
+                && bw >= 3
+                && by0 >= 1
+                && by1 + 1 < ch
+                && bh >= (ch / 3).max(4)
+                && interior_rgb.is_some_and(|(ir, ig, ib)| {
+                    let mut sr = 0.0f32;
+                    let mut sg = 0.0f32;
+                    let mut sb = 0.0f32;
+                    for &ci in comp.iter() {
+                        let (r, g, b) = rgb_buf[ci];
+                        sr += r;
+                        sg += g;
+                        sb += b;
+                    }
+                    let n = comp.len().max(1) as f32;
+                    let dr = sr / n - ir;
+                    let dg = sg / n - ig;
+                    let db = sb / n - ib;
+                    (dr * dr + dg * dg + db * db) < 70.0 * 70.0
+                });
+
+            if (is_thin_lr || is_thin_tb) && !is_clipped_digit_stroke {
                 for &ci in comp.iter() {
                     mask[ci] = 0;
                 }
