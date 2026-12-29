@@ -1,5 +1,6 @@
 use crate::templates::{GLYPH_TEMPLATES, TEMPLATE_LEN, TEMPLATE_SIZE};
 use rummikub_solver::{Color, JokerColor, Tile};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Classification {
@@ -280,13 +281,44 @@ pub fn classify_tile_with_scratch(
 ) -> Option<Classification> {
     let (vec, color) = extract_glyph_vector_with_scratch(rgba, img_w, x, y, w, h, scratch)?;
 
-    let mut scores: [(usize, f32); 14] = [(0, f32::NEG_INFINITY); 14];
+    // Fast pass: (0, 0) aligned dot products across all 14 templates
+    let mut base_scores = [0.0f32; 14];
+    let mut base_best = f32::NEG_INFINITY;
     for (num, tmpl) in GLYPH_TEMPLATES.iter().enumerate() {
         let mut dot = 0.0f32;
         for i in 0..TEMPLATE_LEN {
             dot += vec[i] * tmpl[i];
         }
-        scores[num] = (num, dot);
+        base_scores[num] = dot;
+        if dot > base_best {
+            base_best = dot;
+        }
+    }
+
+    // Shift-invariant refinement (±1px in 24×24 space) absorbs integer bbox quantization
+    // at small/zoomed-out tile sizes (e.g., 8 vs 6, 12 vs 13, thin-line Joker rings).
+    // Only refine plausible candidates (within 0.35 of base_best, plus always check Joker
+    // when its base score > 0.10 or base_best < 0.78).
+    let mut scores: [(usize, f32); 14] = [(0, f32::NEG_INFINITY); 14];
+    let mut blurred_vec: Option<[f32; TEMPLATE_LEN]> = None;
+
+    for num in 0..14 {
+        let mut best = base_scores[num];
+        let refine_shift =
+            best >= base_best - 0.35 || (num == 0 && (best > 0.10 || base_best < 0.78));
+        if refine_shift {
+            best = best.max(best_shifted_ncc(&vec, &GLYPH_TEMPLATES[num], best));
+        }
+        // Thin-line Joker faces lose raw pixel overlap when downscaled; also evaluate
+        // against a 3×3 smoothed Joker template (slightly discounted so digits stay crisp).
+        if num == 0 && (best > 0.25 || base_best < 0.75) {
+            let bvec = blurred_vec.get_or_insert_with(|| blur_3x3_norm(&vec));
+            let btmpl = blurred_joker_template();
+            let b0 = dot_product(bvec, btmpl);
+            let bscore = best_shifted_ncc(bvec, btmpl, b0);
+            best = best.max(bscore * 0.96);
+        }
+        scores[num] = (num, best);
     }
     scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
@@ -318,6 +350,100 @@ pub fn classify_tile_with_scratch(
             (make_tile(third_num), third_score),
         ],
     })
+}
+
+#[inline]
+fn dot_product(a: &[f32; TEMPLATE_LEN], b: &[f32; TEMPLATE_LEN]) -> f32 {
+    let mut sum = 0.0f32;
+    for i in 0..TEMPLATE_LEN {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
+/// Evaluate the 8 neighboring (±1, ±1) pixel shifts in 24×24 space and return the
+/// maximum NCC score (starting from `base_zero_score` at `(0, 0)`).
+fn best_shifted_ncc(
+    vec: &[f32; TEMPLATE_LEN],
+    tmpl: &[f32; TEMPLATE_LEN],
+    base_zero_score: f32,
+) -> f32 {
+    let mut best = base_zero_score;
+    const SHIFTS: [(i32, i32); 8] = [
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-1, 0),
+        (1, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+    ];
+    for (dx, dy) in SHIFTS {
+        let y_start = (-dy).max(0) as usize;
+        let y_end = (TEMPLATE_SIZE as i32 - dy).min(TEMPLATE_SIZE as i32) as usize;
+        let x_start = (-dx).max(0) as usize;
+        let x_end = (TEMPLATE_SIZE as i32 - dx).min(TEMPLATE_SIZE as i32) as usize;
+
+        let mut sum = 0.0f32;
+        for y in y_start..y_end {
+            let vrow = ((y as i32 + dy) as usize) * TEMPLATE_SIZE;
+            let trow = y * TEMPLATE_SIZE;
+            for x in x_start..x_end {
+                sum += vec[vrow + (x as i32 + dx) as usize] * tmpl[trow + x];
+            }
+        }
+        if sum > best {
+            best = sum;
+        }
+    }
+    best
+}
+
+fn blurred_joker_template() -> &'static [f32; TEMPLATE_LEN] {
+    static JOKER_BLUR: OnceLock<[f32; TEMPLATE_LEN]> = OnceLock::new();
+    JOKER_BLUR.get_or_init(|| blur_3x3_norm(&GLYPH_TEMPLATES[0]))
+}
+
+/// Apply a light 3×3 binomial `[1, 2, 1]` smoothing kernel and re-normalize to zero-mean unit L2.
+fn blur_3x3_norm(v: &[f32; TEMPLATE_LEN]) -> [f32; TEMPLATE_LEN] {
+    let mut out = [0.0f32; TEMPLATE_LEN];
+    let sz = TEMPLATE_SIZE as i32;
+    for y in 0..sz {
+        for x in 0..sz {
+            let mut acc = 0.0f32;
+            let mut wsum = 0.0f32;
+            for dy in -1..=1 {
+                let ny = y + dy;
+                if ny < 0 || ny >= sz {
+                    continue;
+                }
+                let wy = if dy == 0 { 2.0 } else { 1.0 };
+                let row = (ny as usize) * TEMPLATE_SIZE;
+                for dx in -1..=1 {
+                    let nx = x + dx;
+                    if nx < 0 || nx >= sz {
+                        continue;
+                    }
+                    let w = wy * if dx == 0 { 2.0 } else { 1.0 };
+                    acc += v[row + nx as usize] * w;
+                    wsum += w;
+                }
+            }
+            out[(y as usize) * TEMPLATE_SIZE + (x as usize)] = acc / wsum;
+        }
+    }
+    let mean = out.iter().sum::<f32>() / (TEMPLATE_LEN as f32);
+    let mut norm_sq = 0.0f32;
+    for x in &mut out {
+        *x -= mean;
+        norm_sq += *x * *x;
+    }
+    let inv_norm = 1.0 / (norm_sq.sqrt() + 1e-6);
+    for x in &mut out {
+        *x *= inv_norm;
+    }
+    out
 }
 
 /// Remove any thin border-hugging seam component (e.g. a 1-4px strip of blue felt

@@ -352,49 +352,69 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
         }
     }
 
-    // 5a. Measure live single-tile height & aspect ratio so multi-row and multi-tile
-    //     strip splitting adapts automatically to any Unity board zoom level.
-    let single_heights: Vec<f32> = raw_boxes
-        .iter()
-        .filter_map(|(b, _)| {
-            let r = (b.w as f32) / (b.h as f32);
-            if b.h <= max_single_h && (0.52..=0.95).contains(&r) {
-                Some(b.h as f32)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let single_ratios: Vec<f32> = raw_boxes
-        .iter()
-        .filter_map(|(b, _)| {
-            let r = (b.w as f32) / (b.h as f32);
-            if b.h <= max_single_h && (0.52..=0.95).contains(&r) {
-                Some(r)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let approx_row_h = if single_heights.len() >= 3 {
-        median_f32(single_heights).max(20.0)
-    } else {
-        ((h as f32) * 0.11).max(32.0)
-    };
-    let tile_aspect = if single_ratios.len() >= 3 {
-        median_f32(single_ratios).clamp(0.64, 0.78)
-    } else {
-        0.715
-    };
-    let eff_max_single_h = (approx_row_h * 1.48).min(max_single_h as f32) as u32;
+    // 5a. Measure live single-tile height & aspect ratio separately for table vs rack
+    //     so larger rack tiles never skew table strip counts or multi-row thresholds.
+    let mut table_single_h: Vec<f32> = Vec::new();
+    let mut table_strip_h: Vec<f32> = Vec::new();
+    let mut table_single_r: Vec<f32> = Vec::new();
+    let mut rack_single_h: Vec<f32> = Vec::new();
+    let mut rack_single_r: Vec<f32> = Vec::new();
 
-    // Split vertically stacked multi-row blobs (e.g. 2-4 rows touching on a dense zoomed-out table)
+    for &(b, _) in &raw_boxes {
+        let r = (b.w as f32) / (b.h as f32);
+        let is_rack = (b.y + b.h / 2) >= rack_top_y;
+        if b.h <= max_single_h && (0.52..=0.95).contains(&r) {
+            if is_rack {
+                rack_single_h.push(b.h as f32);
+                rack_single_r.push(r);
+            } else {
+                table_single_h.push(b.h as f32);
+                table_single_r.push(r);
+            }
+        } else if !is_rack && b.h <= max_single_h && r >= 1.3 {
+            table_strip_h.push(b.h as f32);
+        }
+    }
+
+    let table_row_h = if table_single_h.len() >= 3 {
+        median_f32(table_single_h).max(20.0)
+    } else if !table_single_h.is_empty() || !table_strip_h.is_empty() {
+        table_single_h.extend(table_strip_h);
+        median_f32(table_single_h).max(20.0)
+    } else {
+        ((h as f32) * 0.105).max(28.0)
+    };
+    let table_aspect = if table_single_r.len() >= 3 {
+        median_f32(table_single_r).clamp(0.62, 0.76)
+    } else {
+        0.68
+    };
+    let rack_row_h = if rack_single_h.len() >= 2 {
+        median_f32(rack_single_h).max(24.0)
+    } else {
+        ((h as f32) * 0.125).max(36.0)
+    };
+    let rack_aspect = if rack_single_r.len() >= 2 {
+        median_f32(rack_single_r).clamp(0.62, 0.76)
+    } else {
+        0.68
+    };
+    let table_max_single_h = (table_row_h * 1.48).min(max_single_h as f32) as u32;
+    let rack_max_single_h = (rack_row_h * 1.48).min(max_single_h as f32) as u32;
+
+    // Split vertically stacked multi-row blobs (e.g. 2-6 rows touching on a dense zoomed-out table)
     // and re-trim each horizontal slice against the cream mask so staggered/unequal-width sets
     // (e.g. a 3-tile set touching a 6-tile set vertically) never inherit phantom felt width.
     let mut row_boxes: Vec<BBox> = Vec::with_capacity(raw_boxes.len() + 8);
     for (bbox, _) in raw_boxes {
-        if bbox.h > eff_max_single_h {
-            let rows = ((bbox.h as f32) / approx_row_h).round().clamp(2.0, 4.0) as u32;
+        let is_rack = (bbox.y + bbox.h / 2) >= rack_top_y;
+        let (eff_max_h, row_h) = if is_rack {
+            (rack_max_single_h, rack_row_h)
+        } else {
+            (table_max_single_h, table_row_h)
+        };
+        if bbox.h > eff_max_h {
+            let rows = ((bbox.h as f32) / row_h).round().clamp(2.0, 6.0) as u32;
             let vsplits = find_vertical_splits(rgba, width, bbox, rows);
             for i in 0..rows as usize {
                 let sy0 = vsplits[i];
@@ -429,12 +449,11 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
             tile_boxes.push(bbox);
         } else {
             // Multiple tiles touching horizontally (e.g. 2..13 tiles in a run)
-            let approx_tile_w = (bbox.h as f32) * tile_aspect;
-            let count = ((bbox.w as f32) / approx_tile_w).round().max(2.0) as u32;
-            let splits = find_strip_splits(rgba, width, bbox, count);
-            for i in 0..count as usize {
-                let sx0 = splits[i];
-                let sx1 = splits[i + 1];
+            let is_rack = (bbox.y + bbox.h / 2) >= rack_top_y;
+            let aspect = if is_rack { rack_aspect } else { table_aspect };
+            let splits = split_horizontal_strip(rgba, width, bbox, aspect);
+            for pair in splits.windows(2) {
+                let (sx0, sx1) = (pair[0], pair[1]);
                 if sx1 > sx0 + 8 {
                     tile_boxes.push(BBox {
                         x: sx0,
@@ -458,8 +477,15 @@ pub fn detect_board(rgba: &[u8], width: u32, height: u32) -> BoardDetection {
         else {
             continue;
         };
-        // Reject low-confidence false positives (non-tile cream UI elements)
-        if cls.confidence < 0.62 {
+        // Reject low-confidence false positives (non-tile cream UI elements).
+        // Thin-line Jokers drop in raw NCC at smaller scales while keeping huge margins (>0.30).
+        let accepted = match cls.tile {
+            Tile::Joker { .. } => cls.confidence >= 0.48 && cls.margin >= 0.16,
+            Tile::Number { .. } => {
+                cls.confidence >= 0.62 || (cls.confidence >= 0.52 && cls.margin >= 0.10)
+            }
+        };
+        if !accepted {
             continue;
         }
         let det = DetectedTile {
@@ -593,12 +619,44 @@ fn detect_rack_top_y(rgba: &[u8], w: usize, h: usize) -> u32 {
     top_rack_y.saturating_sub(margin).clamp(lo, hi) as u32
 }
 
-/// Find exact seam x-coordinates dividing a merged horizontal strip of `count` tiles.
-fn find_strip_splits(rgba: &[u8], img_w: u32, bbox: BBox, count: u32) -> Vec<u32> {
+/// Mean luminance along a candidate vertical seam column using ONLY the ink-free bottom
+/// tile body (~68%–95% of height) and thin top rim, so dark vertical digit strokes never
+/// pull seam cuts into the middle of digits.
+fn column_seam_luma(rgba: &[u8], img_w: u32, bbox: BBox, cx: u32) -> f32 {
+    let w = img_w as usize;
+    let x = cx as usize;
+    let top_y0 = bbox.y + 1;
+    let top_y1 = (bbox.y + ((bbox.h as f32) * 0.06).round().max(2.0) as u32)
+        .min(bbox.y + bbox.h.saturating_sub(1));
+    let bot_y0 = (bbox.y + ((bbox.h as f32) * 0.68).floor() as u32).max(top_y1);
+    let bot_y1 = (bbox.y + bbox.h).saturating_sub(2).max(bot_y0 + 1);
+
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for cy in (top_y0..top_y1).chain(bot_y0..bot_y1) {
+        let off = ((cy as usize) * w + x) * 4;
+        if off + 2 < rgba.len() {
+            sum += 0.299 * (rgba[off] as f32)
+                + 0.587 * (rgba[off + 1] as f32)
+                + 0.114 * (rgba[off + 2] as f32);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        255.0
+    } else {
+        sum / (count as f32)
+    }
+}
+
+/// Find exact seam x-coordinates dividing a merged horizontal strip of `count` tiles,
+/// returning `(splits, mean_seam_luma)`.
+fn find_strip_splits(rgba: &[u8], img_w: u32, bbox: BBox, count: u32) -> (Vec<u32>, f32) {
     let mut splits = Vec::with_capacity(count as usize + 1);
     splits.push(bbox.x);
     let step = (bbox.w as f32) / (count as f32);
     let search_rad = (step * 0.14).round().max(2.0) as i32;
+    let mut seam_luma_sum = 0.0f32;
 
     for i in 1..count {
         let nominal = (bbox.x as f32 + step * (i as f32)).round() as i32;
@@ -608,23 +666,56 @@ fn find_strip_splits(rgba: &[u8], img_w: u32, bbox: BBox, count: u32) -> Vec<u32
         let lo = (nominal - search_rad).max(bbox.x as i32 + 2);
         let hi = (nominal + search_rad).min((bbox.x + bbox.w) as i32 - 2);
         for cx in lo..=hi {
-            let mut sum = 0.0f32;
-            for cy in (bbox.y + 2)..(bbox.y + bbox.h - 2) {
-                let off = ((cy as usize) * (img_w as usize) + (cx as usize)) * 4;
-                let luma = 0.299 * (rgba[off] as f32)
-                    + 0.587 * (rgba[off + 1] as f32)
-                    + 0.114 * (rgba[off + 2] as f32);
-                sum += luma;
-            }
-            if sum < lowest_luma {
-                lowest_luma = sum;
+            let luma = column_seam_luma(rgba, img_w, bbox, cx as u32);
+            if luma < lowest_luma {
+                lowest_luma = luma;
                 best_x = cx;
             }
         }
+        seam_luma_sum += lowest_luma;
         splits.push(best_x as u32);
     }
     splits.push(bbox.x + bbox.w);
-    splits
+    let mean_luma = if count > 1 {
+        seam_luma_sum / ((count - 1) as f32)
+    } else {
+        255.0
+    };
+    (splits, mean_luma)
+}
+
+/// Estimate tile count and find split seams for a horizontally merged strip.
+/// On long strips (>=5 tiles) or borderline aspect ratios, verifies `count ± 1` against
+/// seam darkness so slight aspect-ratio drift never causes an off-by-one phase shift.
+fn split_horizontal_strip(rgba: &[u8], img_w: u32, bbox: BBox, tile_aspect: f32) -> Vec<u32> {
+    let approx_tile_w = (bbox.h as f32) * tile_aspect;
+    let approx_count = (bbox.w as f32) / approx_tile_w;
+    let base_count = approx_count.round().max(2.0) as u32;
+
+    if approx_count < 4.5 && (approx_count - approx_count.round()).abs() < 0.28 {
+        return find_strip_splits(rgba, img_w, bbox, base_count).0;
+    }
+
+    let lo_c = base_count.saturating_sub(1).max(2);
+    let hi_c = base_count + 1;
+    let mut best_splits: Option<Vec<u32>> = None;
+    let mut best_cost = f32::INFINITY;
+
+    for c in lo_c..=hi_c {
+        let implied_aspect = (bbox.w as f32) / ((c as f32) * (bbox.h as f32));
+        if !(0.56..=0.82).contains(&implied_aspect) {
+            continue;
+        }
+        let (splits, mean_seam_luma) = find_strip_splits(rgba, img_w, bbox, c);
+        // Gentle aspect prior (6 luma pts per tile away from nominal) vs ~25-60 luma contrast on real seams
+        let cost = mean_seam_luma + (c as f32 - approx_count).abs() * 6.0;
+        if cost < best_cost {
+            best_cost = cost;
+            best_splits = Some(splits);
+        }
+    }
+
+    best_splits.unwrap_or_else(|| find_strip_splits(rgba, img_w, bbox, base_count).0)
 }
 
 fn median_f32(mut vals: Vec<f32>) -> f32 {
@@ -881,9 +972,70 @@ fn find_vertical_splits(rgba: &[u8], img_w: u32, bbox: BBox, rows: u32) -> Vec<u
     splits
 }
 
-/// Auto-heal single-tile glyph ambiguities on table sets using Rummikub set grammar,
-/// avoiding deck-overflowing substitutions, and return user-facing warnings for any
-/// remaining invalid sets or deck overflows (>2 copies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpatialOrder {
+    Group,
+    AscendingRun,
+    DescendingRun,
+}
+
+impl SpatialOrder {
+    fn bonus(self) -> f32 {
+        match self {
+            SpatialOrder::AscendingRun => 0.10,
+            SpatialOrder::Group => 0.08,
+            SpatialOrder::DescendingRun => 0.0,
+        }
+    }
+}
+
+/// Validates a set AND verifies that runs respect physical left-to-right monotonic order
+/// (e.g. `[6, 7, 8]` or `[6, *, 8]` ascending; rejects scrambled runs like `[7, 6, 8]`).
+fn spatial_set_order(tiles: &[Tile]) -> Option<SpatialOrder> {
+    let set = TileSet::try_from_tiles(tiles)?;
+    match set {
+        TileSet::Group { .. } => Some(SpatialOrder::Group),
+        TileSet::Run { .. } => {
+            let mut asc_ok = true;
+            let mut desc_ok = true;
+            let mut prev: Option<(usize, i32)> = None;
+            for (idx, &t) in tiles.iter().enumerate() {
+                if let Tile::Number { value, .. } = t {
+                    let v = value as i32;
+                    if let Some((pi, pv)) = prev {
+                        let di = (idx - pi) as i32;
+                        if v - pv != di {
+                            asc_ok = false;
+                        }
+                        if pv - v != di {
+                            desc_ok = false;
+                        }
+                    }
+                    prev = Some((idx, v));
+                }
+            }
+            if asc_ok {
+                Some(SpatialOrder::AscendingRun)
+            } else if desc_ok {
+                Some(SpatialOrder::DescendingRun)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[inline]
+fn same_deck_bucket(a: Tile, b: Tile) -> bool {
+    match (a, b) {
+        (Tile::Joker { .. }, Tile::Joker { .. }) => true,
+        _ => a == b,
+    }
+}
+
+/// Auto-heal glyph and close-hue ambiguities on table sets using Rummikub set grammar,
+/// spatial run ordering, and global 2-copy deck constraints, and return user-facing
+/// warnings for any remaining invalid sets or deck overflows (>2 copies).
 fn heal_and_validate_table_sets(
     table_sets: &mut [DetectedSet],
     rack_tiles: &[DetectedTile],
@@ -934,44 +1086,59 @@ fn heal_and_validate_table_sets(
 
     for set in table_sets.iter_mut() {
         let raw: Vec<Tile> = set.tiles.iter().map(|t| t.tile).collect();
-        if TileSet::try_from_tiles(&raw).is_some() {
+        if spatial_set_order(&raw).is_some() {
             continue;
         }
 
-        // Try substituting any single tile with its 2nd or 3rd NCC template candidate
-        let mut best_fix: Option<(usize, Tile, f32, f32)> = None;
+        // 1. Try substituting any single tile with its 2nd or 3rd NCC template candidate.
+        //    Score by confidence DROP (smallest override cost) + spatial run order preference
+        //    so healing fixes genuinely ambiguous tiles instead of corrupting confident ones.
+        let mut best_single: Option<(usize, Tile, f32, f32)> = None;
         for (pos, dt) in set.tiles.iter().enumerate() {
             for &(alt_tile, alt_conf) in &dt.alternatives {
-                if alt_conf < 0.68 {
+                if alt_conf < 0.62 {
                     continue;
                 }
-                // Reject heals that would push a tile's global count above the 2-copy deck limit
-                let same_bucket = match (dt.tile, alt_tile) {
-                    (Tile::Joker { .. }, Tile::Joker { .. }) => true,
-                    (a, b) => a == b,
-                };
-                if !same_bucket && current_count(alt_tile, &counts, jokers) >= 2 {
+                if !same_deck_bucket(dt.tile, alt_tile)
+                    && current_count(alt_tile, &counts, jokers) >= 2
+                {
                     continue;
                 }
                 let mut trial = raw.clone();
                 trial[pos] = alt_tile;
-                if TileSet::try_from_tiles(&trial).is_some() {
-                    // Prefer the alternative with highest confidence (smallest drop from original)
-                    let score = alt_conf - (dt.confidence - alt_conf) * 0.5;
-                    let take = match best_fix {
+                if let Some(order) = spatial_set_order(&trial) {
+                    let drop = (dt.confidence - alt_conf).max(0.0);
+                    let overflow_bonus = if current_count(dt.tile, &counts, jokers) > 2 {
+                        0.08
+                    } else {
+                        0.0
+                    };
+                    let score = -drop + 0.15 * alt_conf + order.bonus() + overflow_bonus;
+                    let take = match best_single {
                         None => true,
                         Some((_, _, _, best_sc)) => score > best_sc,
                     };
                     if take {
-                        best_fix = Some((pos, alt_tile, alt_conf, score));
+                        best_single = Some((pos, alt_tile, alt_conf, score));
                     }
                 }
             }
         }
 
-        // If same-color glyph alternatives didn't heal, check for a single close-hue
-        // color misread in a run (e.g. Red <-> Orange or Black <-> Blue) respecting deck cap.
-        if best_fix.is_none() && raw.len() >= 3 {
+        if let Some((pos, healed_tile, healed_conf, _)) = best_single {
+            let prev_tile = set.tiles[pos].tile;
+            sub_count(prev_tile, &mut counts, &mut jokers);
+            add_count(healed_tile, &mut counts, &mut jokers);
+            set.tiles[pos].tile = healed_tile;
+            set.tiles[pos].confidence = healed_conf;
+            set.tiles[pos].margin = 0.0;
+            continue;
+        }
+
+        // 2. Try a single close-hue color misread (Red <-> Yellow, Black <-> Blue)
+        //    for BOTH Runs and Groups, preferring the lowest-confidence or overflowing tile.
+        let mut best_color_fix: Option<(usize, Tile, f32, f32)> = None;
+        if raw.len() >= 3 {
             for (pos, dt) in set.tiles.iter().enumerate() {
                 let Tile::Number { color, value } = dt.tile else {
                     continue;
@@ -991,22 +1158,200 @@ fn heal_and_validate_table_sets(
                 }
                 let mut trial = raw.clone();
                 trial[pos] = alt_tile;
-                if matches!(TileSet::try_from_tiles(&trial), Some(TileSet::Run { .. })) {
-                    best_fix = Some((pos, alt_tile, (dt.confidence * 0.92).max(0.70), dt.confidence));
-                    break;
+                if let Some(order) = spatial_set_order(&trial) {
+                    let overflow_bonus = if current_count(dt.tile, &counts, jokers) > 2 {
+                        0.20
+                    } else {
+                        0.0
+                    };
+                    let score = -dt.confidence + order.bonus() + overflow_bonus;
+                    let take = match best_color_fix {
+                        None => true,
+                        Some((_, _, _, best_sc)) => score > best_sc,
+                    };
+                    if take {
+                        best_color_fix = Some((
+                            pos,
+                            alt_tile,
+                            (dt.confidence * 0.92).max(0.70),
+                            score,
+                        ));
+                    }
                 }
             }
         }
 
-        if let Some((pos, healed_tile, healed_conf, _)) = best_fix {
+        if let Some((pos, healed_tile, healed_conf, _)) = best_color_fix {
             let prev_tile = set.tiles[pos].tile;
             sub_count(prev_tile, &mut counts, &mut jokers);
             add_count(healed_tile, &mut counts, &mut jokers);
             set.tiles[pos].tile = healed_tile;
             set.tiles[pos].confidence = healed_conf;
             set.tiles[pos].margin = 0.0;
+            continue;
+        }
+
+        // 3. Fallback: try a 2-tile glyph substitution for small sets (len 3..=6) when
+        //    two tiles in the same set flipped simultaneously (e.g. [6_R, 8_B, 8_Y] -> [6_R, 6_B, 6_Y]).
+        let mut best_pair: Option<(usize, Tile, f32, usize, Tile, f32, f32)> = None;
+        if (3..=6).contains(&raw.len()) {
+            for i in 0..raw.len() {
+                for j in (i + 1)..raw.len() {
+                    let di = &set.tiles[i];
+                    let dj = &set.tiles[j];
+                    for &(ai, ci) in &di.alternatives {
+                        if ci < 0.60 {
+                            continue;
+                        }
+                        for &(aj, cj) in &dj.alternatives {
+                            if cj < 0.60 {
+                                continue;
+                            }
+                            let mut trial = raw.clone();
+                            trial[i] = ai;
+                            trial[j] = aj;
+                            let Some(order) = spatial_set_order(&trial) else {
+                                continue;
+                            };
+                            // Verify net deck counts stay <= 2 after swapping both tiles
+                            let mut ok_cap = true;
+                            for &cand in &[ai, aj] {
+                                let cur = current_count(cand, &counts, jokers) as i32;
+                                let removed = (same_deck_bucket(di.tile, cand) as i32)
+                                    + (same_deck_bucket(dj.tile, cand) as i32);
+                                let added = (same_deck_bucket(ai, cand) as i32)
+                                    + (same_deck_bucket(aj, cand) as i32);
+                                if cur - removed + added > 2 {
+                                    ok_cap = false;
+                                    break;
+                                }
+                            }
+                            if !ok_cap {
+                                continue;
+                            }
+                            let drop_i = (di.confidence - ci).max(0.0);
+                            let drop_j = (dj.confidence - cj).max(0.0);
+                            let score =
+                                -(drop_i + drop_j) + 0.10 * (ci + cj) + order.bonus();
+                            let take = match best_pair {
+                                None => true,
+                                Some((_, _, _, _, _, _, best_sc)) => score > best_sc,
+                            };
+                            if take {
+                                best_pair = Some((i, ai, ci, j, aj, cj, score));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((i, ai, ci, j, aj, cj, _)) = best_pair {
+            let prev_i = set.tiles[i].tile;
+            let prev_j = set.tiles[j].tile;
+            sub_count(prev_i, &mut counts, &mut jokers);
+            sub_count(prev_j, &mut counts, &mut jokers);
+            add_count(ai, &mut counts, &mut jokers);
+            add_count(aj, &mut counts, &mut jokers);
+            set.tiles[i].tile = ai;
+            set.tiles[i].confidence = ci;
+            set.tiles[i].margin = 0.0;
+            set.tiles[j].tile = aj;
+            set.tiles[j].confidence = cj;
+            set.tiles[j].margin = 0.0;
         } else {
             invalid_count += 1;
+        }
+    }
+
+    // 4. Deck-overflow healing: if any tile appears >2 times globally (e.g. a whole group
+    //    silently shifted [13_R, 13_Y, 13_K] -> [12_R, 12_Y, 12_K]), check whether shifting
+    //    an overflowing group to a shared runner-up value eliminates overflows cleanly.
+    let total_overflow = |counts: &[[u8; 4]; 13], jokers: u8| -> u32 {
+        let mut ov = jokers.saturating_sub(2) as u32;
+        for row in counts {
+            for &c in row {
+                ov += c.saturating_sub(2) as u32;
+            }
+        }
+        ov
+    };
+
+    if total_overflow(&counts, jokers) > 0 {
+        for set in table_sets.iter_mut() {
+            let raw: Vec<Tile> = set.tiles.iter().map(|t| t.tile).collect();
+            let Some(TileSet::Group { value: cur_val, .. }) = TileSet::try_from_tiles(&raw) else {
+                continue;
+            };
+            let has_overflow = set
+                .tiles
+                .iter()
+                .any(|dt| current_count(dt.tile, &counts, jokers) > 2);
+            if !has_overflow {
+                continue;
+            }
+            // Check if every non-joker tile in this group shares a runner-up value `cand_val`
+            let mut best_group_shift: Option<(u8, Vec<f32>, f32)> = None;
+            for cand_val in 1u8..=13 {
+                if cand_val == cur_val {
+                    continue;
+                }
+                let mut alt_confs = Vec::with_capacity(set.tiles.len());
+                let mut total_drop = 0.0f32;
+                let mut all_ok = true;
+                for dt in &set.tiles {
+                    match dt.tile {
+                        Tile::Joker { .. } => alt_confs.push(dt.confidence),
+                        Tile::Number { color, .. } => {
+                            let target = Tile::Number {
+                                color,
+                                value: cand_val,
+                            };
+                            if current_count(target, &counts, jokers) >= 2 {
+                                all_ok = false;
+                                break;
+                            }
+                            if let Some(&(_, ac)) =
+                                dt.alternatives.iter().find(|&&(t, ac)| t == target && ac >= 0.62)
+                            {
+                                total_drop += (dt.confidence - ac).max(0.0);
+                                alt_confs.push(ac);
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if all_ok {
+                    let score = -total_drop;
+                    let take = match &best_group_shift {
+                        None => true,
+                        Some((_, _, best_sc)) => score > *best_sc,
+                    };
+                    if take {
+                        best_group_shift = Some((cand_val, alt_confs, score));
+                    }
+                }
+            }
+            if let Some((new_val, new_confs, _)) = best_group_shift {
+                for (dt, nc) in set.tiles.iter_mut().zip(new_confs) {
+                    if let Tile::Number { color, .. } = dt.tile {
+                        let next_tile = Tile::Number {
+                            color,
+                            value: new_val,
+                        };
+                        sub_count(dt.tile, &mut counts, &mut jokers);
+                        add_count(next_tile, &mut counts, &mut jokers);
+                        dt.tile = next_tile;
+                        dt.confidence = nc;
+                        dt.margin = 0.0;
+                    }
+                }
+                if total_overflow(&counts, jokers) == 0 {
+                    break;
+                }
+            }
         }
     }
 
@@ -1167,5 +1512,142 @@ mod tests {
         let warnings3 = heal_and_validate_table_sets(&mut color_run, &[]);
         assert!(warnings3.is_empty());
         assert_eq!(color_run[0].tiles[0].tile, Tile::Number { color: Color::Red, value: 6 });
+
+        // Spatial run order + delta-drop healing: [8_R(0.84, alt 6_R=0.80), 7_R(0.96), 8_R(0.97, alt 6_R=0.89)]
+        // MUST heal the weak left tile to 6_R ([6_R, 7_R, 8_R]), never corrupt the confident right 8_R!
+        let mut spatial_run = vec![DetectedSet {
+            tiles: vec![
+                DetectedTile {
+                    tile: Tile::Number { color: Color::Red, value: 8 },
+                    bbox: BBox { x: 100, y: 200, w: 36, h: 50 },
+                    confidence: 0.837,
+                    margin: 0.039,
+                    alternatives: [
+                        (Tile::Number { color: Color::Red, value: 6 }, 0.798),
+                        (Tile::Number { color: Color::Red, value: 3 }, 0.692),
+                    ],
+                },
+                make_tile("7_R", 138, 200, 36, 50),
+                DetectedTile {
+                    tile: Tile::Number { color: Color::Red, value: 8 },
+                    bbox: BBox { x: 176, y: 200, w: 36, h: 50 },
+                    confidence: 0.969,
+                    margin: 0.084,
+                    alternatives: [
+                        (Tile::Number { color: Color::Red, value: 6 }, 0.885),
+                        (Tile::Number { color: Color::Red, value: 3 }, 0.820),
+                    ],
+                },
+            ],
+            bbox: BBox { x: 100, y: 200, w: 112, h: 50 },
+        }];
+        let w_spatial = heal_and_validate_table_sets(&mut spatial_run, &[]);
+        assert!(w_spatial.is_empty());
+        let spatial_codes: Vec<String> = spatial_run[0].tiles.iter().map(|t| t.tile.code()).collect();
+        assert_eq!(spatial_codes, vec!["6_R", "7_R", "8_R"]);
+
+        // Close-hue group healing: [6_R(0.95), 6_R(0.78), 6_B(0.95)] heals the weaker 6_R -> 6_Y
+        let mut color_grp = vec![DetectedSet {
+            tiles: vec![
+                DetectedTile { confidence: 0.95, ..make_tile("6_R", 100, 200, 36, 50) },
+                DetectedTile { confidence: 0.78, ..make_tile("6_R", 138, 200, 36, 50) },
+                make_tile("6_B", 176, 200, 36, 50),
+            ],
+            bbox: BBox { x: 100, y: 200, w: 112, h: 50 },
+        }];
+        let w_grp = heal_and_validate_table_sets(&mut color_grp, &[]);
+        assert!(w_grp.is_empty());
+        assert_eq!(color_grp[0].tiles[1].tile, Tile::Number { color: Color::Yellow, value: 6 });
+
+        // 2-tile glyph healing: [6_R, 8_B(alt 6_B), 8_Y(alt 6_Y)] -> [6_R, 6_B, 6_Y]
+        let mut pair_grp = vec![DetectedSet {
+            tiles: vec![
+                make_tile("6_R", 100, 200, 36, 50),
+                DetectedTile {
+                    tile: Tile::Number { color: Color::Blue, value: 8 },
+                    bbox: BBox { x: 138, y: 200, w: 36, h: 50 },
+                    confidence: 0.80,
+                    margin: 0.02,
+                    alternatives: [
+                        (Tile::Number { color: Color::Blue, value: 6 }, 0.78),
+                        (Tile::Number { color: Color::Blue, value: 5 }, 0.65),
+                    ],
+                },
+                DetectedTile {
+                    tile: Tile::Number { color: Color::Yellow, value: 8 },
+                    bbox: BBox { x: 176, y: 200, w: 36, h: 50 },
+                    confidence: 0.81,
+                    margin: 0.03,
+                    alternatives: [
+                        (Tile::Number { color: Color::Yellow, value: 6 }, 0.78),
+                        (Tile::Number { color: Color::Yellow, value: 5 }, 0.64),
+                    ],
+                },
+            ],
+            bbox: BBox { x: 100, y: 200, w: 112, h: 50 },
+        }];
+        let w_pair = heal_and_validate_table_sets(&mut pair_grp, &[]);
+        assert!(w_pair.is_empty());
+        let pair_codes: Vec<String> = pair_grp[0].tiles.iter().map(|t| t.tile.code()).collect();
+        assert_eq!(pair_codes, vec!["6_R", "6_B", "6_Y"]);
+
+        // Deck-overflow group shift: 3x 12_R caused by [13_R, 13_Y, 13_K] misread as 12s -> heals to 13s
+        let mut overflow_sets = vec![
+            DetectedSet {
+                tiles: vec![
+                    make_tile("12_R", 100, 100, 36, 50),
+                    make_tile("12_K", 138, 100, 36, 50),
+                    make_tile("12_B", 176, 100, 36, 50),
+                ],
+                bbox: BBox { x: 100, y: 100, w: 112, h: 50 },
+            },
+            DetectedSet {
+                tiles: vec![
+                    make_tile("10_R", 300, 100, 36, 50),
+                    make_tile("11_R", 338, 100, 36, 50),
+                    make_tile("12_R", 376, 100, 36, 50),
+                ],
+                bbox: BBox { x: 300, y: 100, w: 112, h: 50 },
+            },
+            DetectedSet {
+                tiles: vec![
+                    DetectedTile {
+                        tile: Tile::Number { color: Color::Red, value: 12 },
+                        bbox: BBox { x: 100, y: 200, w: 36, h: 50 },
+                        confidence: 0.78,
+                        margin: 0.04,
+                        alternatives: [
+                            (Tile::Number { color: Color::Red, value: 13 }, 0.74),
+                            (Tile::Number { color: Color::Red, value: 10 }, 0.60),
+                        ],
+                    },
+                    DetectedTile {
+                        tile: Tile::Number { color: Color::Yellow, value: 12 },
+                        bbox: BBox { x: 138, y: 200, w: 36, h: 50 },
+                        confidence: 0.77,
+                        margin: 0.03,
+                        alternatives: [
+                            (Tile::Number { color: Color::Yellow, value: 13 }, 0.74),
+                            (Tile::Number { color: Color::Yellow, value: 10 }, 0.60),
+                        ],
+                    },
+                    DetectedTile {
+                        tile: Tile::Number { color: Color::Black, value: 12 },
+                        bbox: BBox { x: 176, y: 200, w: 36, h: 50 },
+                        confidence: 0.79,
+                        margin: 0.05,
+                        alternatives: [
+                            (Tile::Number { color: Color::Black, value: 13 }, 0.74),
+                            (Tile::Number { color: Color::Black, value: 10 }, 0.60),
+                        ],
+                    },
+                ],
+                bbox: BBox { x: 100, y: 200, w: 112, h: 50 },
+            },
+        ];
+        let w_ov = heal_and_validate_table_sets(&mut overflow_sets, &[]);
+        assert!(w_ov.is_empty(), "expected overflow healed, got {w_ov:?}");
+        let ov_codes: Vec<String> = overflow_sets[2].tiles.iter().map(|t| t.tile.code()).collect();
+        assert_eq!(ov_codes, vec!["13_R", "13_Y", "13_K"]);
     }
 }

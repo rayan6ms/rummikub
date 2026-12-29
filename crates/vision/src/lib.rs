@@ -138,7 +138,13 @@ mod tests {
             .collect();
         let base_rack: Vec<String> = baseline.rack_tiles.iter().map(|t| t.tile.code()).collect();
 
-        for (rw, rh) in [(900u32, 506u32), (1600u32, 900u32)] {
+        for (rw, rh) in [
+            (640u32, 360u32),
+            (768, 432),
+            (854, 480),
+            (900, 506),
+            (1600, 900),
+        ] {
             let resized = image::imageops::resize(
                 &orig,
                 rw,
@@ -146,6 +152,11 @@ mod tests {
                 image::imageops::FilterType::Triangle,
             );
             let det = detect_board(resized.as_raw(), rw, rh);
+            assert!(
+                det.warnings.is_empty(),
+                "expected zero warnings at {rw}x{rh}, got {:?}",
+                det.warnings
+            );
             let got_table: Vec<Vec<String>> = det
                 .table_sets
                 .iter()
@@ -155,6 +166,113 @@ mod tests {
             assert_eq!(got_table, base_table, "table mismatch at {rw}x{rh}");
             assert_eq!(got_rack, base_rack, "rack mismatch at {rw}x{rh}");
         }
+    }
+
+    #[test]
+    fn classifies_downscaled_reference_sprites_down_to_15x22() {
+        let tiles_dir = workspace_root().join("fixtures/tiles");
+        let mut sprites = Vec::new();
+        for entry in std::fs::read_dir(&tiles_dir).expect("read fixtures/tiles") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("png") {
+                continue;
+            }
+            let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
+            let expected = Tile::parse(&stem).unwrap();
+            let img = image::open(&path).unwrap().to_rgba8();
+            sprites.push((stem, expected, img));
+        }
+        assert_eq!(sprites.len(), 54);
+
+        for (tw, th) in [(22u32, 33u32), (18, 27), (15, 22)] {
+            for (stem, expected, img) in &sprites {
+                let resized = image::imageops::resize(
+                    img,
+                    tw,
+                    th,
+                    image::imageops::FilterType::Triangle,
+                );
+                let cls = classify_tile(resized.as_raw(), tw, 0, 0, tw, th)
+                    .unwrap_or_else(|| panic!("no classification for {stem} at {tw}x{th}"));
+                assert_eq!(
+                    cls.tile, *expected,
+                    "mismatch on {stem} at {tw}x{th}: got {:?} (conf={:.3}, margin={:.3})",
+                    cls.tile, cls.confidence, cls.margin
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn splits_long_13_tile_run_and_zoomed_out_touching_rows() {
+        let root = workspace_root();
+        let orig = image::open(root.join("fixtures/game.png"))
+            .unwrap()
+            .to_rgba8();
+        let (w, h) = orig.dimensions();
+        let base_det = detect_board(orig.as_raw(), w, h);
+
+        // 1. 13-tile horizontally touching run (43x62, ratio=0.694) with 84px rack tiles present
+        let mut run_canvas = orig.clone();
+        for y in 0..465u32 {
+            for x in 100..1015u32 {
+                run_canvas.put_pixel(x, y, image::Rgba([15, 55, 118, 255]));
+            }
+        }
+        let expected_run: Vec<String> = (1..=13).map(|v| format!("{v}_R")).collect();
+        for (i, code) in expected_run.iter().enumerate() {
+            let spr = image::open(root.join(format!("fixtures/tiles/{code}.png")))
+                .unwrap()
+                .to_rgba8();
+            let res = image::imageops::resize(&spr, 43, 62, image::imageops::FilterType::Triangle);
+            image::imageops::overlay(&mut run_canvas, &res, 140 + (i as i64) * 43, 180);
+        }
+        let det_run = detect_board(run_canvas.as_raw(), w, h);
+        let got_run: Vec<String> = det_run
+            .table_sets
+            .iter()
+            .flat_map(|s| s.tiles.iter().map(|t| t.tile.code()))
+            .collect();
+        assert_eq!(got_run, expected_run, "13-tile strip split mismatch");
+
+        // 2. Zoomed-out 2-row touching sets (~40px tiles, 2 rows = 80px <= 84px rack height!)
+        //    must still split vertically using table-only row height calibration.
+        let crop_scaled = |idx: usize| -> image::RgbaImage {
+            let b = base_det.table_sets[idx].bbox;
+            let crop = image::imageops::crop_imm(&orig, b.x, b.y, b.w, b.h).to_image();
+            image::imageops::resize(
+                &crop,
+                ((b.w as f32) * 0.65).round() as u32,
+                ((b.h as f32) * 0.65).round() as u32,
+                image::imageops::FilterType::Triangle,
+            )
+        };
+        let s0 = crop_scaled(0);
+        let s9 = crop_scaled(9);
+        let s2 = crop_scaled(2);
+        let mut zoom_canvas = orig.clone();
+        for y in 0..465u32 {
+            for x in 100..1015u32 {
+                zoom_canvas.put_pixel(x, y, image::Rgba([15, 55, 118, 255]));
+            }
+        }
+        image::imageops::overlay(&mut zoom_canvas, &s0, 200, 120);
+        image::imageops::overlay(&mut zoom_canvas, &s9, 200, 120 + (s0.height() as i64) - 2);
+        image::imageops::overlay(&mut zoom_canvas, &s2, 550, 260);
+        let det_zoom = detect_board(zoom_canvas.as_raw(), w, h);
+        let got_zoom: Vec<Vec<String>> = det_zoom
+            .table_sets
+            .iter()
+            .map(|s| s.tiles.iter().map(|t| t.tile.code()).collect())
+            .collect();
+        assert_eq!(
+            got_zoom,
+            vec![
+                vec!["1_B", "1_Y", "1_R"],
+                vec!["7_B", "8_B", "9_B", "10_B", "11_B"],
+                vec!["7_K", "8_K", "9_K"],
+            ]
+        );
     }
 
     #[test]
