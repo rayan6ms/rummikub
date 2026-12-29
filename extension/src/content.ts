@@ -118,6 +118,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   let lastAnalysis: RunAnalysis | null = null;
   let manualOverride: { tableSets: Tile[][]; rack: Tile[] } | null = null;
   let prevTurnRackCount: number | null = null;
+  let prevTurnTableTileCount: number | null = null;
   let busy = false;
   let autoTurnEnabled = initialAutoTurn;
   let autoStepEnabled = initialAutoStep;
@@ -378,6 +379,20 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     currentMode: GameMode,
     isNewTurn: boolean,
   ): GameMode => {
+    const tableTileCount = detection.table_sets.reduce(
+      (sum, set) => sum + set.tiles.length,
+      0,
+    );
+    let rackDeadwood = 0;
+    let rackHasJoker = false;
+    for (const dt of detection.rack_tiles) {
+      if (dt.tile.kind === "joker") {
+        rackHasJoker = true;
+        rackDeadwood += 30;
+      } else {
+        rackDeadwood += dt.tile.value;
+      }
+    }
     const transition = resolveEffectiveModeTransition({
       tableSetCount: detection.table_sets.length,
       rackCount: detection.rack_tiles.length,
@@ -386,8 +401,13 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       userManuallyPickedMode,
       autoTurnEnabled,
       prevTurnRackCount,
+      tableTileCount,
+      prevTurnTableTileCount,
+      rackDeadwood,
+      rackHasJoker,
     });
     prevTurnRackCount = transition.nextPrevRackCount;
+    prevTurnTableTileCount = transition.nextPrevTableTileCount;
     if (transition.resetManualPick) {
       userManuallyPickedMode = false;
     }
@@ -705,6 +725,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
               turnEndStreak = 0;
               lobbyMissStreak = 0;
               prevTurnRackCount = null;
+              prevTurnTableTileCount = null;
               manualOverride = null;
               userManuallyPickedMode = false;
               cancelRetryTimer();
@@ -740,6 +761,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
             // even when an opponent goes first and puts sets on the table before Turn 1!
             if (sawLobby) {
               prevTurnRackCount = null;
+              prevTurnTableTileCount = null;
               userManuallyPickedMode = false;
               hud.setMode("initial_meld");
               hud.setModeNotice("New match — 30pt opening mode active.");
@@ -845,6 +867,35 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
         autoStepPausedForStep = null;
         savePrefs({ autoStep: enabled });
         if (!enabled) cancelStepCheckTimer();
+      },
+      onSaveSnapshot: async () => {
+        const canvas = findGameCanvas();
+        if (!canvas || canvas.width === 0 || canvas.height === 0) {
+          hud.showError("No active game canvas to snapshot.");
+          return false;
+        }
+        return new Promise<boolean>((resolve) => {
+          requestAnimationFrame(() => {
+            canvas.toBlob((blob) => {
+              if (!blob) {
+                resolve(false);
+                return;
+              }
+              const now = new Date();
+              const pad = (n: number) => String(n).padStart(2, "0");
+              const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+              const url = URL.createObjectURL(blob);
+              const link = document.createElement("a");
+              link.href = url;
+              link.download = `rummikub-board-${stamp}.png`;
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+              window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+              resolve(true);
+            }, "image/png");
+          });
+        });
       },
       onEditorStateChange: (open, selection) => {
         overlay.setPickMode(open, selection, (ref) => {

@@ -64,6 +64,7 @@ export interface HudCallbacks {
   onDebugChange: (enabled: boolean) => void;
   onAutoChange: (enabled: boolean) => void;
   onAutoStepChange?: (enabled: boolean) => void;
+  onSaveSnapshot?: () => Promise<boolean> | boolean;
   onEditorStateChange?: (open: boolean, selection: BoardTileRef | null) => void;
   onManualBoardApply: (tableSets: Tile[][], rack: Tile[]) => void;
 }
@@ -1318,6 +1319,27 @@ export class SolverHud {
     });
 
     btns.append(autoBtn, autoStepBtn, dbgBtn, clearBtn);
+
+    if (this.callbacks.onSaveSnapshot) {
+      const snapBtn = document.createElement("button");
+      snapBtn.type = "button";
+      snapBtn.className = "mini-btn";
+      snapBtn.textContent = "Snapshot";
+      snapBtn.title = "Download raw #unity-canvas PNG snapshot for fixtures/debugging";
+      snapBtn.addEventListener("click", () => {
+        const res = this.callbacks.onSaveSnapshot?.();
+        void Promise.resolve(res).then((ok) => {
+          if (!ok) return;
+          snapBtn.textContent = "Saved!";
+          snapBtn.classList.add("active");
+          window.setTimeout(() => {
+            snapBtn.textContent = "Snapshot";
+            snapBtn.classList.remove("active");
+          }, 1400);
+        });
+      });
+      btns.appendChild(snapBtn);
+    }
 
     if (this.lastAnalysis) {
       const editBtn = document.createElement("button");

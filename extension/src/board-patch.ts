@@ -171,20 +171,27 @@ export interface ModeResolutionInput {
   userManuallyPickedMode: boolean;
   autoTurnEnabled: boolean;
   prevTurnRackCount: number | null;
+  tableTileCount?: number;
+  prevTurnTableTileCount?: number | null;
+  rackDeadwood?: number;
+  rackHasJoker?: boolean;
 }
 
 export interface ModeResolutionResult {
   mode: GameMode;
   notice: string | null | undefined;
   nextPrevRackCount: number;
+  nextPrevTableTileCount: number;
   resetManualPick: boolean;
 }
 
 /**
- * Pure mode transition logic between `initial_meld` (30pt) and `smart` (Normal):
+ * Pure mode transition logic between `initial_meld` (30pt), `smart` (Normal), and `endgame`:
  * - Empty table automatically enters 30pt mode unless the user explicitly picked a mode.
  * - Switching 30pt -> Normal happens only at the start of a NEW turn after the rack
  *   shrunk by >= 3 tiles (so mid-opening-turn manual re-scans never drop 30pt early).
+ * - In Normal mode, switches to Endgame automatically when late-game table density or
+ *   opponent turn surges create acute deadwood/Joker risk (unless user manually picked).
  */
 export function resolveEffectiveModeTransition(
   input: ModeResolutionInput,
@@ -197,7 +204,18 @@ export function resolveEffectiveModeTransition(
     userManuallyPickedMode,
     autoTurnEnabled,
     prevTurnRackCount,
+    tableTileCount = 0,
+    prevTurnTableTileCount = null,
+    rackDeadwood = 0,
+    rackHasJoker = false,
   } = input;
+
+  const nextPrevRackCount =
+    isNewTurn || prevTurnRackCount === null ? rackCount : prevTurnRackCount;
+  const nextPrevTableTileCount =
+    isNewTurn || prevTurnTableTileCount === null
+      ? tableTileCount
+      : prevTurnTableTileCount;
 
   if (
     tableSetCount === 0 &&
@@ -209,8 +227,8 @@ export function resolveEffectiveModeTransition(
       notice: autoTurnEnabled
         ? "Empty table — switched to 30pt opening mode."
         : "Empty table — switched to 30pt opening mode (switch to Normal after melding).",
-      nextPrevRackCount:
-        isNewTurn || prevTurnRackCount === null ? rackCount : prevTurnRackCount,
+      nextPrevRackCount,
+      nextPrevTableTileCount,
       resetManualPick: false,
     };
   }
@@ -225,16 +243,47 @@ export function resolveEffectiveModeTransition(
     return {
       mode: "smart",
       notice: "30pt opening done — switched back to Normal mode.",
-      nextPrevRackCount: rackCount,
+      nextPrevRackCount,
+      nextPrevTableTileCount,
       resetManualPick: true,
     };
+  }
+
+  // Late-game / opponent-surge Endgame detection in Normal mode
+  if (
+    isNewTurn &&
+    currentMode === "smart" &&
+    !userManuallyPickedMode &&
+    (rackHasJoker || rackDeadwood >= 35)
+  ) {
+    const myPlayedApprox =
+      prevTurnRackCount !== null ? Math.max(0, prevTurnRackCount - rackCount) : 0;
+    const oppPlayed =
+      prevTurnTableTileCount !== null
+        ? Math.max(0, tableTileCount - (prevTurnTableTileCount + myPlayedApprox))
+        : 0;
+    const veryLate = tableTileCount >= 72;
+    const lateSurge = tableTileCount >= 62 && oppPlayed >= 3;
+    const bigSurge = tableTileCount >= 48 && oppPlayed >= 5;
+
+    if (veryLate || lateSurge || bigSurge) {
+      const surgeNote =
+        oppPlayed >= 3 ? `, opponents played +${oppPlayed}` : "";
+      return {
+        mode: "endgame",
+        notice: `Late-game danger (${tableTileCount} table tiles${surgeNote}) — switched to Endgame mode.`,
+        nextPrevRackCount,
+        nextPrevTableTileCount,
+        resetManualPick: false,
+      };
+    }
   }
 
   return {
     mode: currentMode,
     notice: isNewTurn ? null : undefined,
-    nextPrevRackCount:
-      isNewTurn || prevTurnRackCount === null ? rackCount : prevTurnRackCount,
+    nextPrevRackCount,
+    nextPrevTableTileCount,
     resetManualPick: false,
   };
 }

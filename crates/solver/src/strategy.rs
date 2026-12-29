@@ -335,21 +335,19 @@ pub fn recommend_strategies(
         None
     };
 
-    // Candidate: Max Points (Endgame deadwood dump)
-    let max_pts_sol = solve_board(
-        table_sets,
-        rack,
-        SolveOptions {
-            objective: Objective::MaxPoints,
-            initial_meld: false,
-            minimize_disruption: true,
-            allow_table_repair: false,
-        },
-    );
-
     if mode == GameMode::Endgame {
         // Endgame: shedding maximum penalty points (especially jokers = -30!) comes first
-        let mut primary = max_pts_sol.clone();
+        let max_pts_sol = solve_board(
+            table_sets,
+            rack,
+            SolveOptions {
+                objective: Objective::MaxPoints,
+                initial_meld: false,
+                minimize_disruption: true,
+                allow_table_repair: false,
+            },
+        );
+        let mut primary = max_pts_sol;
         let primary_after = evaluate_rack(&primary.remaining_rack);
         let full_after = evaluate_rack(&full_tiles.remaining_rack);
         if full_after.deadwood_points < primary_after.deadwood_points {
@@ -544,28 +542,110 @@ pub fn recommend_strategies(
             }
         }
 
-        // Offer Max Points if it sheds >= 8 more deadwood points than our primary playable plan
+        // Offer Max Points only when a fast score-only probe confirms it can shed >= 8 more
+        // deadwood points than our primary playable plan (avoids an expensive 2nd full solve
+        // on dense boards when MaxTiles already sheds near-maximum deadwood).
         let baseline_deadwood = if plans[0].solution.playable {
             plans[0].rack_after.deadwood_points
         } else {
             evaluate_rack(&full_tiles.remaining_rack).deadwood_points
         };
-        let max_pts_deadwood = evaluate_rack(&max_pts_sol.remaining_rack).deadwood_points;
-        if max_pts_sol.playable
-            && !plans.iter().any(|p| same_move(&p.solution, &max_pts_sol))
-            && max_pts_deadwood + 8 <= baseline_deadwood
-        {
-            plans.push(make_plan(
-                PlanKind::MaxPoints,
-                format!("Shed {} pts", rack_now.deadwood_points.saturating_sub(max_pts_deadwood)),
-                format!(
-                    "Leaves {} fewer deadwood pts ({} tiles)",
-                    baseline_deadwood - max_pts_deadwood,
-                    max_pts_sol.tiles_played
-                ),
-                table_sets,
-                max_pts_sol,
-            ));
+        if baseline_deadwood >= 8 {
+            let all_table_tiles: Vec<Tile> = table_sets.iter().flatten().copied().collect();
+            let total_table_c = TileCounts::from_tiles(&all_table_tiles);
+            let rack_c = TileCounts::from_tiles(rack);
+            let worth_max_pts = solve_dp_score_only(
+                &total_table_c,
+                &rack_c,
+                Objective::MaxPoints,
+                false,
+            )
+            .is_some_and(|sc| {
+                sc.tiles_played > 0
+                    && rack_now
+                        .deadwood_points
+                        .saturating_sub(sc.points_played as u32)
+                        + 8
+                        <= baseline_deadwood
+            });
+            if worth_max_pts {
+                let max_pts_sol = solve_board(
+                    table_sets,
+                    rack,
+                    SolveOptions {
+                        objective: Objective::MaxPoints,
+                        initial_meld: false,
+                        minimize_disruption: true,
+                        allow_table_repair: false,
+                    },
+                );
+                let max_pts_deadwood = evaluate_rack(&max_pts_sol.remaining_rack).deadwood_points;
+                if max_pts_sol.playable
+                    && !plans.iter().any(|p| same_move(&p.solution, &max_pts_sol))
+                    && max_pts_deadwood + 8 <= baseline_deadwood
+                {
+                    plans.push(make_plan(
+                        PlanKind::MaxPoints,
+                        format!(
+                            "Shed {} pts",
+                            rack_now.deadwood_points.saturating_sub(max_pts_deadwood)
+                        ),
+                        format!(
+                            "Leaves {} fewer deadwood pts ({} tiles)",
+                            baseline_deadwood - max_pts_deadwood,
+                            max_pts_sol.tiles_played
+                        ),
+                        table_sets,
+                        max_pts_sol,
+                    ));
+                }
+            }
+        }
+
+        // Anti-feeding guard: if our recommended plan frees a previously pinned table Joker
+        // (turning it into an opponent-stealable loose Joker), offer a safe alternative that
+        // keeps table Joker sets locked (when playable) and clearly flag the risk.
+        if plans[0].solution.playable && freed_table_jokers(table_sets, &plans[0].solution) > 0 {
+            if let Some(safe) = find_safe_no_joker_unlock_play(table_sets, rack)
+                && !plans.iter().any(|p| same_move(&p.solution, &safe))
+                && freed_table_jokers(table_sets, &safe) == 0
+            {
+                let safe_plan = make_plan(
+                    PlanKind::QuickPlay,
+                    format!(
+                        "Safe ({} tile{})",
+                        safe.tiles_played,
+                        plural(safe.tiles_played)
+                    ),
+                    "Keeps table Joker pinned from opponents".to_string(),
+                    table_sets,
+                    safe,
+                );
+                // If primary only shed 1 low/mid tile while freeing a table Joker, rank Safe first!
+                if plans[0].solution.tiles_played <= 1
+                    && plans[0].solution.points_played <= 10
+                    && safe_plan.solution.tiles_played >= 1
+                {
+                    plans.insert(0, safe_plan);
+                } else {
+                    plans.push(safe_plan);
+                }
+            }
+            for plan in &mut plans {
+                if plan.solution.playable && freed_table_jokers(table_sets, &plan.solution) > 0 {
+                    if plan.solution.tiles_played == 1
+                        && plan.solution.remaining_rack.len() >= 2
+                        && table_tile_count < 55
+                    {
+                        plan.reason = format!(
+                            "{} · Caution: frees a table Joker (consider drawing)",
+                            plan.reason
+                        );
+                    } else {
+                        plan.reason = format!("{} · Caution: frees a table Joker", plan.reason);
+                    }
+                }
+            }
         }
     }
 
@@ -626,13 +706,15 @@ pub fn recommend_strategies(
         ),
     };
 
+    let primary_frees_joker =
+        primary.solution.playable && freed_table_jokers(table_sets, &primary.solution) > 0;
     let tip = match primary.kind {
         PlanKind::HoldJoker if !primary.solution.playable => format!(
             "{} · {} pts in hand",
             primary.reason, primary.rack_after.deadwood_points
         ),
         PlanKind::BestPlay => {
-            if primary.solution.jokers_played > 0 {
+            let base_tip = if primary.solution.jokers_played > 0 {
                 format!(
                     "Uses {} Joker{} · {} drag{} · {} pts left",
                     primary.solution.jokers_played,
@@ -661,6 +743,11 @@ pub fn recommend_strategies(
                     plural(ts),
                     primary.rack_after.deadwood_points
                 )
+            };
+            if primary_frees_joker {
+                format!("Caution: frees a table Joker · {base_tip}")
+            } else {
+                base_tip
             }
         }
         _ => format!(
@@ -823,6 +910,78 @@ fn recommend_initial_meld(
 #[inline]
 fn real_tiles_played(sol: &SolveResult) -> u32 {
     sol.tiles_played.saturating_sub(sol.jokers_played)
+}
+
+/// Returns how many additional loose (opponent-stealable) Jokers `sol` introduces on the
+/// table compared to the touched input sets. Always 0 on a winning turn.
+fn freed_table_jokers(table_sets: &[Vec<Tile>], sol: &SolveResult) -> u32 {
+    if !sol.playable || sol.remaining_rack.is_empty() {
+        return 0;
+    }
+    let before_parsed: Vec<TileSet> = sol
+        .touched_sets
+        .iter()
+        .filter_map(|&idx| table_sets.get(idx).and_then(|s| TileSet::try_from_tiles(s)))
+        .collect();
+    let before_loose = crate::count_loose_jokers(&before_parsed);
+    let after_loose = crate::count_loose_jokers(&sol.new_sets);
+    after_loose.saturating_sub(before_loose)
+}
+
+/// Find the best Joker-free play that leaves every table set containing a Joker untouched,
+/// used as a safe fallback when the primary play would unlock a pinned table Joker.
+fn find_safe_no_joker_unlock_play(table_sets: &[Vec<Tile>], rack: &[Tile]) -> Option<SolveResult> {
+    if table_sets.iter().any(|s| TileSet::try_from_tiles(s).is_none()) {
+        return None;
+    }
+    let mut safe_indices: Vec<usize> = Vec::new();
+    let mut safe_table: Vec<Vec<Tile>> = Vec::new();
+    for (i, set) in table_sets.iter().enumerate() {
+        if !set.iter().any(|t| t.is_joker()) {
+            safe_indices.push(i);
+            safe_table.push(set.clone());
+        }
+    }
+    if safe_indices.len() == table_sets.len() {
+        return None;
+    }
+    let non_joker_rack: Vec<Tile> = rack.iter().copied().filter(|t| !t.is_joker()).collect();
+    let held_jokers: Vec<Tile> = rack.iter().copied().filter(|t| t.is_joker()).collect();
+    let sub = solve_board(&safe_table, &non_joker_rack, SolveOptions::default());
+    if !sub.playable {
+        return None;
+    }
+
+    let touched_orig: Vec<usize> = sub.touched_sets.iter().map(|&si| safe_indices[si]).collect();
+    let mut kept_sets = Vec::new();
+    let mut full_table = Vec::new();
+    for (i, raw) in table_sets.iter().enumerate() {
+        if !touched_orig.contains(&i) {
+            kept_sets.push(i);
+            if let Some(ts) = TileSet::try_from_tiles(raw) {
+                full_table.push(ts);
+            }
+        }
+    }
+    full_table.extend(sub.new_sets.iter().cloned());
+    let mut remaining_rack = sub.remaining_rack;
+    remaining_rack.extend(held_jokers);
+
+    let res = SolveResult {
+        playable: true,
+        tiles_played: sub.tiles_played,
+        points_played: sub.points_played,
+        jokers_played: sub.jokers_played,
+        played_from_rack: sub.played_from_rack,
+        remaining_rack,
+        kept_sets,
+        touched_sets: touched_orig,
+        new_sets: sub.new_sets,
+        full_table,
+    };
+    verify_solution(table_sets, rack, &res, SolveOptions::default())
+        .ok()
+        .map(|()| res)
 }
 
 /// Decides whether spending additional rack Joker(s) in `cand` over `base` is strategically

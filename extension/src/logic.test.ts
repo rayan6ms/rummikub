@@ -241,4 +241,55 @@ describe("board patching & mode transitions", () => {
     // Manually patched tile (confidence === 1, margin === 1) stays calm
     expect(isUncertainTile({ ...dt("6_R", 0, 0), confidence: 1, margin: 1 })).toBe(false);
   });
+
+  it("auto-switches Normal -> Endgame on late-game or opponent surge danger unless manually overridden", () => {
+    // Late game (64 table tiles) + opponent dumped 4 tiles + holding Joker -> switches to Endgame
+    const danger = resolveEffectiveModeTransition({
+      tableSetCount: 18,
+      tableTileCount: 64,
+      prevTurnTableTileCount: 59,
+      rackCount: 5,
+      prevTurnRackCount: 6, // player played 1 tile -> opponent played 64 - (59 + 1) = 4
+      rackDeadwood: 45,
+      rackHasJoker: true,
+      currentMode: "smart",
+      isNewTurn: true,
+      userManuallyPickedMode: false,
+      autoTurnEnabled: true,
+    });
+    expect(danger.mode).toBe("endgame");
+    expect(danger.notice).toContain("Endgame");
+
+    // Same board, but user has low deadwood (<35) and no Joker -> stays calmly in Normal
+    const lowRisk = resolveEffectiveModeTransition({
+      tableSetCount: 18,
+      tableTileCount: 64,
+      prevTurnTableTileCount: 59,
+      rackCount: 4,
+      prevTurnRackCount: 5,
+      rackDeadwood: 18,
+      rackHasJoker: false,
+      currentMode: "smart",
+      isNewTurn: true,
+      userManuallyPickedMode: false,
+      autoTurnEnabled: true,
+    });
+    expect(lowRisk.mode).toBe("smart");
+
+    // User manually chose Normal -> never overrides back to Endgame
+    const manual = resolveEffectiveModeTransition({
+      tableSetCount: 22,
+      tableTileCount: 74,
+      prevTurnTableTileCount: 70,
+      rackCount: 4,
+      prevTurnRackCount: 4,
+      rackDeadwood: 52,
+      rackHasJoker: true,
+      currentMode: "smart",
+      isNewTurn: true,
+      userManuallyPickedMode: true,
+      autoTurnEnabled: true,
+    });
+    expect(manual.mode).toBe("smart");
+  });
 });
