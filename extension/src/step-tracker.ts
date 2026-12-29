@@ -1,5 +1,11 @@
 import { tileCode } from "./types";
-import type { MovePlan, StrategyPlan, Tile } from "./types";
+import type {
+  BBox,
+  BoardDetection,
+  MovePlan,
+  StrategyPlan,
+  Tile,
+} from "./types";
 
 export const DOCK_W = 304;
 export const DOCK_W_COMPACT = 276;
@@ -214,4 +220,143 @@ export function shouldStartInSpotlight(plan: StrategyPlan | null): boolean {
     }
   }
   return false;
+}
+
+function normalizedTileKey(t: Tile): string {
+  return t.kind === "joker" ? "0_*" : tileCode(t);
+}
+
+function tileMultisetSignature(tiles: readonly Tile[]): string {
+  return tiles.map(normalizedTileKey).sort().join("|");
+}
+
+function countTilesByKey(tiles: readonly Tile[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const t of tiles) {
+    const k = normalizedTileKey(t);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function bboxesNear(a: BBox, b: BBox, pad = 64): boolean {
+  const overlapsX = a.x - pad <= b.x + b.w && b.x - pad <= a.x + a.w;
+  const overlapsY = a.y - pad <= b.y + b.h && b.y - pad <= a.y + a.h;
+  if (overlapsX && overlapsY) return true;
+  const acx = a.x + a.w / 2;
+  const acy = a.y + a.h / 2;
+  const bcx = b.x + b.w / 2;
+  const bcy = b.y + b.h / 2;
+  const maxDist = Math.max(a.w, b.w, a.h, b.h) * 1.65;
+  return Math.hypot(acx - bcx, acy - bcy) <= maxDist;
+}
+
+/**
+ * Checks whether `stepIdx` of `plan` is visibly completed on `liveDetection`
+ * compared against the turn-start `baseDetection` and already-completed steps.
+ *
+ * Designed to avoid false positives during partial drags:
+ * 1. Every rack tile required by `completedSteps ∪ {stepIdx}` must have left the rack.
+ * 2. For `modify_set`, a live table set matching `step.after` must exist near the
+ *    anchored set's position (or increase the global count of that set signature).
+ * 3. For `create_set`, the live table must contain enough copies of `step.after` to
+ *    account for any pre-existing copies plus all completed copies including this step.
+ */
+export function isStepCompletedOnLiveBoard(
+  plan: StrategyPlan,
+  stepIdx: number,
+  baseDetection: BoardDetection,
+  liveDetection: BoardDetection,
+  completedSteps: ReadonlySet<number>,
+): boolean {
+  const step = plan.move_plan.steps[stepIdx];
+  if (!step || !liveDetection.in_match) return false;
+
+  // 1. Verify required rack tiles for completedSteps ∪ {stepIdx} have left the rack
+  const stepsToAccount = new Set<number>(completedSteps);
+  stepsToAccount.add(stepIdx);
+
+  const baseRackCounts = countTilesByKey(
+    baseDetection.rack_tiles.map((t) => t.tile),
+  );
+  const neededFromRack = new Map<string, number>();
+  let totalRackNeeded = 0;
+  for (const sIdx of stepsToAccount) {
+    const s = plan.move_plan.steps[sIdx];
+    if (!s) continue;
+    const transfers = s.kind === "modify_set" ? s.added : s.transfers;
+    for (const tr of transfers) {
+      if (tr.from.kind === "rack") {
+        const k = normalizedTileKey(tr.tile);
+        neededFromRack.set(k, (neededFromRack.get(k) ?? 0) + 1);
+        totalRackNeeded += 1;
+      }
+    }
+  }
+
+  const expectedRemainingTotal = Math.max(
+    0,
+    baseDetection.rack_tiles.length - totalRackNeeded,
+  );
+  // Guard against a blank/occluded rack scan accidentally satisfying "<= expected"
+  if (liveDetection.rack_tiles.length === 0 && expectedRemainingTotal > 0) {
+    return false;
+  }
+
+  const liveRackCounts = countTilesByKey(
+    liveDetection.rack_tiles.map((t) => t.tile),
+  );
+  for (const [key, usedQty] of neededFromRack.entries()) {
+    const baseQty = baseRackCounts.get(key) ?? 0;
+    const maxAllowedLive = Math.max(0, baseQty - usedQty);
+    if ((liveRackCounts.get(key) ?? 0) > maxAllowedLive) {
+      return false;
+    }
+  }
+
+  // 2. Verify target set now exists on the live table
+  const targetSig = tileMultisetSignature(step.after.tiles);
+  const liveMatchingSets = liveDetection.table_sets.filter(
+    (s) => tileMultisetSignature(s.tiles.map((t) => t.tile)) === targetSig,
+  );
+  if (liveMatchingSets.length === 0) {
+    return false;
+  }
+
+  const baseSigCount = baseDetection.table_sets.filter(
+    (s) => tileMultisetSignature(s.tiles.map((t) => t.tile)) === targetSig,
+  ).length;
+
+  let priorProduced = 0;
+  let priorConsumed = 0;
+  for (const sIdx of completedSteps) {
+    if (sIdx === stepIdx) continue;
+    const s = plan.move_plan.steps[sIdx];
+    if (!s) continue;
+    if (tileMultisetSignature(s.after.tiles) === targetSig) {
+      priorProduced += 1;
+    }
+    if (
+      s.kind === "modify_set" &&
+      tileMultisetSignature(s.before) === targetSig
+    ) {
+      priorConsumed += 1;
+    }
+  }
+
+  if (step.kind === "modify_set") {
+    const anchorSet = baseDetection.table_sets[step.anchor_set_idx];
+    if (
+      anchorSet &&
+      liveMatchingSets.some((ls) => bboxesNear(ls.bbox, anchorSet.bbox))
+    ) {
+      return true;
+    }
+    const minRequired = Math.max(1, baseSigCount + priorProduced + 1 - priorConsumed);
+    return liveMatchingSets.length >= minRequired;
+  }
+
+  // CreateSet: require live count to cover pre-existing + completed + this new set
+  const minRequired = Math.max(1, baseSigCount + priorProduced + 1 - priorConsumed);
+  return liveMatchingSets.length >= minRequired;
 }

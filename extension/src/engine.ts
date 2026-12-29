@@ -208,6 +208,18 @@ export async function checkCanvasTurnState(
   return check_turn_state(thumb.rgba, thumb.width, thumb.height) as TurnState;
 }
 
+/**
+ * Lightweight (~8.6 ms) full-frame detection without invoking the solver,
+ * used to verify live drag completion for Auto-step advancement.
+ */
+export async function detectCanvasOnly(
+  canvas: HTMLCanvasElement,
+): Promise<BoardDetection> {
+  await initEngine();
+  const { rgba, width, height } = await captureCanvasRgba(canvas);
+  return detect_only(rgba, width, height) as BoardDetection;
+}
+
 export async function analyzeCanvas(
   canvas: HTMLCanvasElement,
   mode: GameMode,

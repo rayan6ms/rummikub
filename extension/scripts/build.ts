@@ -40,8 +40,10 @@ if (!hookBuild.success) {
   process.exit(1);
 }
 
-// Copy manifest.json and compiled WASM binary
+// Copy manifest.json, popup, icons, and compiled WASM binary
 cpSync(resolve(root, "manifest.json"), resolve(dist, "manifest.json"));
+cpSync(resolve(root, "popup.html"), resolve(dist, "popup.html"));
+cpSync(resolve(root, "icons"), resolve(dist, "icons"), { recursive: true });
 cpSync(
   resolve(root, "src/wasm-pkg/rummikub_wasm_bg.wasm"),
   resolve(dist, "wasm/rummikub_wasm_bg.wasm"),

@@ -5,10 +5,11 @@ import {
   isTransferFromParked,
 } from "./step-tracker";
 import type { PlanProvenance } from "./step-tracker";
-import { setLetter, tileCode } from "./types";
+import { isValidTileSet, setLetter, tileCode } from "./types";
 import type {
   BBox,
   BoardDetection,
+  BoardTileRef,
   DetectedTile,
   MoveStep,
   StrategyPlan,
@@ -51,6 +52,9 @@ export class CanvasOverlay {
   private provenance: PlanProvenance | null = null;
   private createSetZones: Map<number, BBox> = new Map();
   private debugMode = false;
+  private pickMode = false;
+  private selectedTile: BoardTileRef | null = null;
+  private onTilePick: ((ref: BoardTileRef) => void) | null = null;
   private visible = true;
   /** `null` = Overview ("All"), number = spotlight a specific step index with live arrows */
   private activeStepIdx: number | null = null;
@@ -118,6 +122,22 @@ export class CanvasOverlay {
     this.redraw();
   }
 
+  /**
+   * Enables click-to-fix mode while the Fix Tiles drawer is open:
+   * individual detected tile hitboxes on the canvas become clickable so
+   * users can pick a misread tile directly on `#unity-canvas` in one click.
+   */
+  setPickMode(
+    enabled: boolean,
+    selected: BoardTileRef | null,
+    onPick?: (ref: BoardTileRef) => void,
+  ): void {
+    this.pickMode = enabled;
+    this.selectedTile = enabled ? selected : null;
+    this.onTilePick = enabled ? (onPick ?? null) : null;
+    this.redraw();
+  }
+
   setStepState(
     stepIdx: number | null,
     completed: ReadonlySet<number>,
@@ -136,6 +156,10 @@ export class CanvasOverlay {
     this.createSetZones = plan
       ? this.computeCreateSetZones(detection, plan)
       : new Map();
+    this.debugMode = false;
+    this.pickMode = false;
+    this.selectedTile = null;
+    this.onTilePick = null;
     this.activeStepIdx = null;
     this.completedSteps.clear();
     this.allDone = false;
@@ -148,6 +172,10 @@ export class CanvasOverlay {
     this.plan = null;
     this.provenance = null;
     this.createSetZones.clear();
+    this.debugMode = false;
+    this.pickMode = false;
+    this.selectedTile = null;
+    this.onTilePick = null;
     this.activeStepIdx = null;
     this.completedSteps.clear();
     this.allDone = false;
@@ -177,6 +205,11 @@ export class CanvasOverlay {
 
     this.svg.setAttribute("viewBox", `0 0 ${det.width} ${det.height}`);
     this.appendDefs();
+
+    if (this.pickMode) {
+      this.drawPickLayer(det);
+      return;
+    }
 
     if (this.debugMode) {
       this.drawDebugLayer(det);
@@ -1436,6 +1469,102 @@ export class CanvasOverlay {
         }),
       );
     }
+  }
+
+  private drawPickLayer(det: BoardDetection): void {
+    const style = el("style", {});
+    style.textContent = `
+      .pick-hit { pointer-events: auto; cursor: pointer; }
+      .pick-hit:hover { fill: rgba(56, 189, 248, 0.28); stroke: #7dd3fc; stroke-width: 3; }
+    `;
+    this.svg.appendChild(style);
+
+    const drawHit = (
+      dt: DetectedTile,
+      ref: BoardTileRef,
+      flagged: boolean,
+    ): void => {
+      const { x, y, w, h } = dt.bbox;
+      const isSelected =
+        this.selectedTile !== null &&
+        this.selectedTile.zone === ref.zone &&
+        this.selectedTile.setIdx === ref.setIdx &&
+        this.selectedTile.tileIdx === ref.tileIdx;
+
+      const stroke = isSelected
+        ? "#38bdf8"
+        : flagged
+          ? "#f59e0b"
+          : ref.zone === "rack"
+            ? "rgba(34, 197, 94, 0.72)"
+            : "rgba(248, 250, 252, 0.50)";
+      const fill = isSelected
+        ? "rgba(56, 189, 248, 0.26)"
+        : flagged
+          ? "rgba(245, 158, 11, 0.20)"
+          : "rgba(13, 25, 43, 0.08)";
+
+      const hit = el("rect", {
+        class: "pick-hit",
+        x: String(x - 1),
+        y: String(y - 1),
+        width: String(w + 2),
+        height: String(h + 2),
+        rx: "5",
+        fill,
+        stroke,
+        "stroke-width": isSelected ? "3.5" : flagged ? "2.5" : "1.5",
+        ...(!isSelected && !flagged ? { "stroke-dasharray": "4 3" } : {}),
+      });
+      hit.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onTilePick?.(ref);
+      });
+      this.svg.appendChild(hit);
+
+      if (isSelected || flagged) {
+        const label = tileCode(dt.tile);
+        const bw = Math.max(w, 34);
+        const by = Math.max(0, y - 16);
+        this.svg.appendChild(
+          el("rect", {
+            x: String(x),
+            y: String(by),
+            width: String(bw),
+            height: "15",
+            rx: "3",
+            fill: isSelected ? "#38bdf8" : "#f59e0b",
+          }),
+        );
+        const txt = el("text", {
+          x: String(x + bw / 2),
+          y: String(by + 11.5),
+          "text-anchor": "middle",
+          "font-family": "ui-monospace, monospace",
+          "font-size": "10.5",
+          "font-weight": "800",
+          fill: "#0d192b",
+        });
+        txt.textContent = label;
+        this.svg.appendChild(txt);
+      }
+    };
+
+    det.table_sets.forEach((set, setIdx) => {
+      const setInvalid = !isValidTileSet(set.tiles.map((t) => t.tile));
+      set.tiles.forEach((dt, tileIdx) => {
+        drawHit(
+          dt,
+          { zone: "table", setIdx, tileIdx },
+          setInvalid || dt.confidence < 0.75,
+        );
+      });
+    });
+
+    det.rack_tiles.forEach((dt, tileIdx) => {
+      drawHit(dt, { zone: "rack", setIdx: 0, tileIdx }, dt.confidence < 0.75);
+    });
   }
 
   private drawDebugLayer(det: BoardDetection): void {

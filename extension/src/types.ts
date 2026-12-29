@@ -28,6 +28,12 @@ export interface DetectedSet {
   bbox: BBox;
 }
 
+export interface BoardTileRef {
+  zone: "rack" | "table";
+  setIdx: number;
+  tileIdx: number;
+}
+
 export interface TurnState {
   in_match: boolean;
   is_my_turn: boolean;

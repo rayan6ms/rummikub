@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust:
+    name: Rust Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --profile wasm-release --target wasm32-unknown-unknown -p rummikub-wasm
+
+  extension:
+    name: Extension Typecheck, Lint & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: oven-sh/setup-bun@v2
+      - uses: astral-sh/setup-uv@v5
+      - name: Install wasm-bindgen-cli
+        run: |
+          WB_VER=$(cargo metadata --format-version=1 | jq -r '.packages[] | select(.name=="wasm-bindgen") | .version' | head -n 1)
+          cargo install --locked wasm-bindgen-cli --version "$WB_VER"
+      - name: Install & verify extension
+        working-directory: extension
+        run: |
+          bun install --frozen-lockfile
+          bun run build:all
+          bun run typecheck
+          bun run lint
+          bun test

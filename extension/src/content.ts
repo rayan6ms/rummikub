@@ -1,27 +1,37 @@
 import {
+  patchDetectionWithManualTiles,
+  resolveEffectiveModeTransition,
+} from "./board-patch";
+import {
   analyzeCanvas,
   capturePollThumbnail,
   checkCanvasTurnState,
   computeBoardFrameDelta,
+  detectCanvasOnly,
   findGameCanvas,
   initEngine,
   reRecommendBoard,
 } from "./engine";
 import { SolverHud } from "./hud";
 import { CanvasOverlay } from "./overlay";
-import { EDGE_PAD, getDockNeeded } from "./step-tracker";
-import { tileCode } from "./types";
-import type { BBox, BoardDetection, DetectedTile, GameMode, RunAnalysis, Tile } from "./types";
+import {
+  EDGE_PAD,
+  getDockNeeded,
+  isStepCompletedOnLiveBoard,
+} from "./step-tracker";
+import type { BoardDetection, GameMode, RunAnalysis, Tile } from "./types";
 
 export interface MountConfig {
   wasmUrl?: string;
   autoTurn?: boolean;
+  autoStep?: boolean;
 }
 
 const PREF_STORAGE_KEY = "rummikub_v2_prefs";
 
 interface StoredPrefs {
   autoTurn?: boolean;
+  autoStep?: boolean;
   mode?: GameMode;
 }
 
@@ -92,6 +102,10 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     config.autoTurn !== undefined
       ? config.autoTurn
       : (savedPrefs.autoTurn ?? true);
+  const initialAutoStep =
+    config.autoStep !== undefined
+      ? config.autoStep
+      : (savedPrefs.autoStep ?? true);
   const initialMode: GameMode =
     savedPrefs.mode === "initial_meld" ||
     savedPrefs.mode === "endgame" ||
@@ -106,6 +120,10 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
   let prevTurnRackCount: number | null = null;
   let busy = false;
   let autoTurnEnabled = initialAutoTurn;
+  let autoStepEnabled = initialAutoStep;
+  let autoStepPausedForStep: number | null = null;
+  let stepCheckTimer: number | null = null;
+  let stepCheckInFlight = false;
   let analysisEpoch = 0;
   let pollEpoch = 0;
   let pollInFlight = false;
@@ -234,161 +252,113 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     }
   };
 
-  /**
-   * Patches manual tile edits back onto detected bounding boxes using tile-code multiset
-   * matching first (so deleting/inserting a tile doesn't shift unrelated tiles onto wrong boxes),
-   * and resets confidence/margin for manually edited tiles.
-   */
-  const patchTileListWithOriginals = (
-    editedTiles: Tile[],
-    origTiles: readonly DetectedTile[],
-    fallbackBBox: BBox,
-  ): DetectedTile[] => {
-    const usedOrig = new Set<number>();
-    const matchedOrig: (DetectedTile | null)[] = editedTiles.map((tile) => {
-      const code = tileCode(tile);
-      for (let i = 0; i < origTiles.length; i++) {
-        if (usedOrig.has(i)) continue;
-        if (tileCode(origTiles[i].tile) === code) {
-          usedOrig.add(i);
-          return origTiles[i];
-        }
-      }
-      return null;
-    });
-
-    return editedTiles.map((tile, idx) => {
-      const exact = matchedOrig[idx];
-      if (exact) {
-        return {
-          tile,
-          bbox: exact.bbox,
-          confidence: 1,
-          margin: 1,
-        };
-      }
-      // Fall back to the positional slot if unused, otherwise the nearest remaining slot
-      let slot: DetectedTile | null = null;
-      if (idx < origTiles.length && !usedOrig.has(idx)) {
-        usedOrig.add(idx);
-        slot = origTiles[idx];
-      } else {
-        for (let i = 0; i < origTiles.length; i++) {
-          if (!usedOrig.has(i)) {
-            usedOrig.add(i);
-            slot = origTiles[i];
-            break;
-          }
-        }
-      }
-      return {
-        tile,
-        bbox: slot ? slot.bbox : fallbackBBox,
-        confidence: 1,
-        margin: 1,
-      };
-    });
-  };
-
-  const unionBBoxes = (boxes: readonly BBox[], fallback: BBox): BBox => {
-    if (boxes.length === 0) return fallback;
-    let minX = Number.POSITIVE_INFINITY;
-    let minY = Number.POSITIVE_INFINITY;
-    let maxX = Number.NEGATIVE_INFINITY;
-    let maxY = Number.NEGATIVE_INFINITY;
-    for (const b of boxes) {
-      minX = Math.min(minX, b.x);
-      minY = Math.min(minY, b.y);
-      maxX = Math.max(maxX, b.x + b.w);
-      maxY = Math.max(maxY, b.y + b.h);
+  const cancelStepCheckTimer = (): void => {
+    if (stepCheckTimer !== null) {
+      window.clearTimeout(stepCheckTimer);
+      stepCheckTimer = null;
     }
-    return {
-      x: minX,
-      y: minY,
-      w: Math.max(1, maxX - minX),
-      h: Math.max(1, maxY - minY),
-    };
   };
 
-  const patchDetectionWithManualTiles = (
-    base: BoardDetection,
-    tableSets: Tile[][],
-    rack: Tile[],
-  ): BoardDetection => {
-    const usedOrigSets = new Set<number>();
-    const defaultTableBBox: BBox = {
-      x: Math.round(base.width * 0.5),
-      y: Math.round(base.rack_top_y * 0.45),
-      w: 42,
-      h: 56,
-    };
-
-    const patchedTable = tableSets.map((set, sIdx) => {
-      // Match the best original table set by tile-code overlap (so deleting a set doesn't shift all later sets)
-      let bestOrigIdx: number | null = null;
-      let bestOverlap = 0;
-      const wantedCounts = new Map<string, number>();
-      for (const t of set) {
-        const c = tileCode(t);
-        wantedCounts.set(c, (wantedCounts.get(c) ?? 0) + 1);
+  /**
+   * After a drag ends on `#unity-canvas`, waits briefly for Unity's tile snap animation
+   * to finish and runs a ~8.6ms WASM board scan. If the active step's target set and rack
+   * state are satisfied on the live board, automatically checks off the step and advances!
+   */
+  const scheduleLiveStepCheck = (): void => {
+    cancelStepCheckTimer();
+    if (
+      !autoStepEnabled ||
+      busy ||
+      stepCheckInFlight ||
+      hud.isCollapsed() ||
+      hud.isEditorOpen() ||
+      manualOverride !== null ||
+      !lastAnalysis?.advice.playable
+    ) {
+      return;
+    }
+    const plan = hud.getActivePlan();
+    if (!plan || !plan.solution.playable || plan.move_plan.steps.length === 0) {
+      return;
+    }
+    const epoch = analysisEpoch;
+    stepCheckTimer = window.setTimeout(() => {
+      stepCheckTimer = null;
+      if (
+        epoch !== analysisEpoch ||
+        !autoStepEnabled ||
+        busy ||
+        stepCheckInFlight ||
+        hud.isCollapsed() ||
+        hud.isEditorOpen() ||
+        manualOverride !== null ||
+        !lastAnalysis
+      ) {
+        return;
       }
-      for (let oi = 0; oi < base.table_sets.length; oi++) {
-        if (usedOrigSets.has(oi)) continue;
-        const rem = new Map(wantedCounts);
-        let overlap = 0;
-        for (const dt of base.table_sets[oi].tiles) {
-          const c = tileCode(dt.tile);
-          const n = rem.get(c) ?? 0;
-          if (n > 0) {
-            rem.set(c, n - 1);
-            overlap += 1;
+      const activePlan = hud.getActivePlan();
+      if (!activePlan || !activePlan.solution.playable) return;
+      const canvas = findGameCanvas();
+      if (!canvas) return;
+
+      stepCheckInFlight = true;
+      void detectCanvasOnly(canvas)
+        .then((liveDet) => {
+          if (
+            epoch !== analysisEpoch ||
+            !autoStepEnabled ||
+            hud.isEditorOpen() ||
+            manualOverride !== null ||
+            !lastAnalysis
+          ) {
+            return;
           }
-        }
-        if (overlap > bestOverlap) {
-          bestOverlap = overlap;
-          bestOrigIdx = oi;
-        }
-      }
-      if (bestOrigIdx === null && sIdx < base.table_sets.length && !usedOrigSets.has(sIdx)) {
-        bestOrigIdx = sIdx;
-      }
-      const origSet = bestOrigIdx !== null ? base.table_sets[bestOrigIdx] : undefined;
-      if (bestOrigIdx !== null) {
-        usedOrigSets.add(bestOrigIdx);
-      }
-      const fallbackTileBBox =
-        origSet?.tiles[origSet.tiles.length - 1]?.bbox ?? defaultTableBBox;
-      const tiles = patchTileListWithOriginals(
-        set,
-        origSet?.tiles ?? [],
-        fallbackTileBBox,
-      );
-      const bbox = unionBBoxes(
-        tiles.map((t) => t.bbox),
-        origSet ? origSet.bbox : fallbackTileBBox,
-      );
-      return { tiles, bbox };
-    });
+          const curPlan = hud.getActivePlan();
+          if (!curPlan || !curPlan.solution.playable) return;
+          const baseDet = lastAnalysis.detection;
+          const activeStep = hud.getActiveStep();
+          const completed = hud.getCompletedSteps();
 
-    const fallbackRackBBox: BBox =
-      base.rack_tiles[base.rack_tiles.length - 1]?.bbox ?? {
-        x: Math.round(base.width * 0.5),
-        y: Math.round(base.rack_top_y + 12),
-        w: 42,
-        h: 56,
-      };
-    const patchedRack = patchTileListWithOriginals(
-      rack,
-      base.rack_tiles,
-      fallbackRackBBox,
-    );
-
-    return {
-      ...base,
-      table_sets: patchedTable,
-      rack_tiles: patchedRack,
-      warnings: [],
-    };
+          if (activeStep !== null) {
+            if (autoStepPausedForStep === activeStep) return;
+            if (
+              isStepCompletedOnLiveBoard(
+                curPlan,
+                activeStep,
+                baseDet,
+                liveDet,
+                completed,
+              )
+            ) {
+              autoStepPausedForStep = null;
+              hud.stepBy(1);
+            }
+          } else {
+            // Overview mode (<=3 drags / 1-step play): mark all done once every step landed
+            const steps = curPlan.move_plan.steps;
+            if (steps.length === 0 || completed.size >= steps.length) return;
+            const simDone = new Set<number>(completed);
+            let allLanded = true;
+            for (let i = 0; i < steps.length; i++) {
+              if (simDone.has(i)) continue;
+              if (
+                !isStepCompletedOnLiveBoard(curPlan, i, baseDet, liveDet, simDone)
+              ) {
+                allLanded = false;
+                break;
+              }
+              simDone.add(i);
+            }
+            if (allLanded) {
+              hud.markAllStepsDone();
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          stepCheckInFlight = false;
+        });
+    }, 340);
   };
 
   const resolveEffectiveMode = (
@@ -396,49 +366,26 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     currentMode: GameMode,
     isNewTurn: boolean,
   ): GameMode => {
-    const rackCount = detection.rack_tiles.length;
-
-    // 1. Empty table always requires a 30pt initial meld (even if a stale Endgame mode lingered)
-    if (
-      detection.table_sets.length === 0 &&
-      currentMode !== "initial_meld" &&
-      !userManuallyPickedMode
-    ) {
-      hud.setMode("initial_meld");
-      hud.setModeNotice(
-        autoTurnEnabled
-          ? "Empty table — switched to 30pt opening mode."
-          : "Empty table — switched to 30pt opening mode (switch to Normal after melding).",
-      );
-      if (isNewTurn || prevTurnRackCount === null) {
-        prevTurnRackCount = rackCount;
-      }
-      return "initial_meld";
-    }
-
-    // 2. Only auto-switch 30pt -> Normal at the start of a NEW turn after rack shrunk by >= 3
-    //    (prevents mid-opening-turn manual re-scans from prematurely leaving 30pt mode).
-    if (
-      isNewTurn &&
-      currentMode === "initial_meld" &&
-      detection.table_sets.length > 0 &&
-      prevTurnRackCount !== null &&
-      prevTurnRackCount - rackCount >= 3
-    ) {
-      hud.setMode("smart");
-      hud.setModeNotice("30pt opening done — switched back to Normal mode.");
+    const transition = resolveEffectiveModeTransition({
+      tableSetCount: detection.table_sets.length,
+      rackCount: detection.rack_tiles.length,
+      currentMode,
+      isNewTurn,
+      userManuallyPickedMode,
+      autoTurnEnabled,
+      prevTurnRackCount,
+    });
+    prevTurnRackCount = transition.nextPrevRackCount;
+    if (transition.resetManualPick) {
       userManuallyPickedMode = false;
-      prevTurnRackCount = rackCount;
-      return "smart";
     }
-
-    if (isNewTurn) {
-      hud.setModeNotice(null);
-      prevTurnRackCount = rackCount;
-    } else if (prevTurnRackCount === null) {
-      prevTurnRackCount = rackCount;
+    if (transition.mode !== currentMode) {
+      hud.setMode(transition.mode);
     }
-    return currentMode;
+    if (transition.notice !== undefined) {
+      hud.setModeNotice(transition.notice);
+    }
+    return transition.mode;
   };
 
   const runSolve = async (
@@ -475,6 +422,8 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       lastDetection = analysis.detection;
       lastAnalysis = analysis;
       manualOverride = null;
+      autoStepPausedForStep = null;
+      cancelStepCheckTimer();
       const primaryPlan = analysis.advice.plans[0] ?? null;
       const initialStep = hud.renderAnalysis(analysis, false);
       hud.setTurnStatus("ready");
@@ -609,7 +558,9 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     analysisEpoch += 1;
     wasMyTurn = false;
     turnEndStreak = 0;
+    autoStepPausedForStep = null;
     cancelRetryTimer();
+    cancelStepCheckTimer();
     if (settleTimer !== null) {
       window.clearTimeout(settleTimer);
       settleTimer = null;
@@ -834,7 +785,9 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       },
       onClear: () => {
         analysisEpoch += 1;
+        autoStepPausedForStep = null;
         cancelRetryTimer();
+        cancelStepCheckTimer();
         overlay.clear();
         hud.clearResult();
         lastDetection = null;
@@ -875,6 +828,17 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
         savePrefs({ autoTurn: enabled });
         setAutoTurn(enabled);
       },
+      onAutoStepChange: (enabled) => {
+        autoStepEnabled = enabled;
+        autoStepPausedForStep = null;
+        savePrefs({ autoStep: enabled });
+        if (!enabled) cancelStepCheckTimer();
+      },
+      onEditorStateChange: (open, selection) => {
+        overlay.setPickMode(open, selection, (ref) => {
+          hud.selectTileFromCanvas(ref);
+        });
+      },
       onManualBoardApply: (tableSets, rack) => {
         void reRunMode(hud.getMode(), tableSets, rack);
       },
@@ -882,6 +846,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     {
       initialMode,
       initialAutoTurn,
+      initialAutoStep,
       initialCollapsed: initialAutoTurn,
     },
   );
@@ -914,6 +879,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       lastAnalysis?.advice.playable
     ) {
       e.preventDefault();
+      autoStepPausedForStep = null;
       hud.stepBy(1);
     } else if (
       (e.code === "KeyA" || e.code === "ArrowLeft") &&
@@ -921,7 +887,8 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       lastAnalysis?.advice.playable
     ) {
       e.preventDefault();
-      hud.stepBy(-1);
+      const prevStep = hud.stepBy(-1);
+      autoStepPausedForStep = prevStep;
     } else if (e.code === "Escape") {
       if (hud.handleEscape()) {
         e.preventDefault();
@@ -937,6 +904,15 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     }
   };
   window.addEventListener("keydown", onKeyDown);
+
+  const onPointerUp = (e: PointerEvent) => {
+    const c = findGameCanvas();
+    if (!c) return;
+    if (e.target === c || c.contains(e.target as Node)) {
+      scheduleLiveStepCheck();
+    }
+  };
+  window.addEventListener("pointerup", onPointerUp, { passive: true });
 
   const onResize = () => {
     const c = findGameCanvas();
@@ -975,10 +951,12 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
     },
     destroy: () => {
       analysisEpoch += 1;
+      cancelStepCheckTimer();
       setAutoTurn(false);
       canvasObserver?.disconnect();
       resetContainerTransform();
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       overlay.destroy();

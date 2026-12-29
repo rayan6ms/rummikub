@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Rummikub Solver v2</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        width: 280px;
+        padding: 14px;
+        background: #0d192b;
+        color: #f5f1e8;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-size: 12.5px;
+        line-height: 1.45;
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 10px;
+      }
+      .head img {
+        width: 30px;
+        height: 30px;
+        border-radius: 7px;
+      }
+      .title {
+        font-size: 14px;
+        font-weight: 800;
+        color: #faf6ee;
+      }
+      .sub {
+        font-size: 11px;
+        color: #9bb1cc;
+      }
+      .card {
+        background: #13233b;
+        border: 1px solid rgba(235, 226, 208, 0.14);
+        border-radius: 9px;
+        padding: 9px 10px;
+        margin-bottom: 10px;
+      }
+      .keys {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 6px 10px;
+        align-items: center;
+      }
+      kbd {
+        display: inline-block;
+        padding: 2px 6px;
+        border-radius: 4px;
+        background: #091220;
+        border: 1px solid rgba(235, 226, 208, 0.18);
+        color: #ece1cb;
+        font-family: ui-monospace, monospace;
+        font-size: 11px;
+        font-weight: 700;
+        text-align: center;
+      }
+      .note {
+        font-size: 11.5px;
+        color: #b7c8de;
+        margin: 0 0 10px;
+      }
+      .cta {
+        display: block;
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: #ece1cb;
+        color: #0d192b;
+        font-weight: 800;
+        text-align: center;
+        text-decoration: none;
+      }
+      .cta:hover { background: #f8f1e3; }
+    </style>
+  </head>
+  <body>
+    <div class="head">
+      <img src="icons/icon-48.png" alt="" />
+      <div>
+        <div class="title">Rummikub Solver v2</div>
+        <div class="sub">Rust + WebAssembly Co-Pilot</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="keys">
+        <kbd>S</kbd><span>Scan &amp; solve current board</span>
+        <kbd>Space</kbd><span>Check off step &amp; advance arrows</span>
+        <kbd>A</kbd><span>Previous step</span>
+        <kbd>Esc</kbd><span>Close picker or clear overlay</span>
+      </div>
+    </div>
+
+    <p class="note">
+      Auto-turn &amp; Auto-step run directly inside <strong>rummikub-apps.com</strong>.
+      If you just loaded or updated the extension, refresh your game tab once.
+    </p>
+
+    <a class="cta" href="https://rummikub-apps.com/" target="_blank" rel="noopener noreferrer">
+      Open rummikub-apps.com
+    </a>
+  </body>
+</html>
