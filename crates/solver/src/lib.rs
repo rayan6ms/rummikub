@@ -165,12 +165,50 @@ pub fn solve_board(
         }
     }
 
+    let affinities: Vec<u32> = table_sets
+        .iter()
+        .map(|s| set_rack_affinity(s, &rack_counts))
+        .collect();
+
+    // Fast path 2: when 0-set and 1-set plays failed, probe pairs among the top-9 highest
+    // rack-affinity table sets (<= 36 tiny 6-10 tile probes, ~0.3 ms) to catch clean 2-set
+    // combos that greedy batch-locking orders can miss.
+    if candidate_masks.is_empty()
+        && valid_indices.len() == table_sets.len()
+        && valid_indices.len() >= 2
+    {
+        let mut top_sets = valid_indices.clone();
+        top_sets.sort_by(|&a, &b| {
+            affinities[b]
+                .cmp(&affinities[a])
+                .then_with(|| table_sets[a].len().cmp(&table_sets[b].len()))
+                .then(a.cmp(&b))
+        });
+        top_sets.truncate(9);
+
+        'pair_search: for i in 0..top_sets.len() {
+            for j in (i + 1)..top_sets.len() {
+                let a = top_sets[i];
+                let b = top_sets[j];
+                let mut pair_counts = set_counts[a];
+                pair_counts.add_counts(&set_counts[b]);
+                if solve_dp_score_only(&pair_counts, &rack_counts, options.objective, false)
+                    .is_some_and(|sc| sc.same_primary(target_score))
+                {
+                    let mut locked = vec![true; table_sets.len()];
+                    locked[a] = false;
+                    locked[b] = false;
+                    candidate_masks.push((locked, pair_counts));
+                    if candidate_masks.len() >= 6 {
+                        break 'pair_search;
+                    }
+                }
+            }
+        }
+    }
+
     // Multi-set portfolio: try complementary locking orders and pick the lowest-drag plan
     if candidate_masks.is_empty() {
-        let affinities: Vec<u32> = table_sets
-            .iter()
-            .map(|s| set_rack_affinity(s, &rack_counts))
-            .collect();
         let has_joker: Vec<bool> = table_sets
             .iter()
             .map(|s| s.iter().any(|t| t.is_joker()))
@@ -189,8 +227,20 @@ pub fn solve_board(
                 .then(a.cmp(&b))
         });
 
-        // Order 3 (only if any table set has a joker and differs from Order 2): lock joker sets first
+        // Order 3: lock short unrelated sets first (keeps longer high-affinity runs open for clean splits)
+        let mut ord_affinity_short = valid_indices.clone();
+        ord_affinity_short.sort_by(|&a, &b| {
+            affinities[a]
+                .cmp(&affinities[b])
+                .then_with(|| table_sets[a].len().cmp(&table_sets[b].len()))
+                .then(a.cmp(&b))
+        });
+
+        // Order 4 (only if any table set has a joker): lock joker sets first
         let mut orders: Vec<Vec<usize>> = vec![ord_len_desc, ord_affinity];
+        if !orders.contains(&ord_affinity_short) {
+            orders.push(ord_affinity_short);
+        }
         if has_joker.iter().any(|&h| h) {
             let mut ord_joker_keep = valid_indices.clone();
             ord_joker_keep.sort_by(|&a, &b| {
@@ -249,10 +299,10 @@ pub fn solve_board(
         return unplayable_result(table_sets, rack);
     };
 
-    // Drag-reduction pass: for complex multi-set rearrangements (>= 6 drags), check if
-    // peeling any directly extendable rack tile onto a locked table set strictly reduces
-    // total physical drags (e.g. two 1-drag appends instead of splitting a 5-tile run).
-    if best_rank.0 >= 6
+    // Drag-reduction pass: for multi-set rearrangements (>= 4 drags), check if peeling
+    // any directly extendable rack tile onto a locked table set strictly reduces physical
+    // drags (e.g. two 1-drag appends instead of splitting a 5-tile run).
+    if best_rank.2 >= 4
         && let Some(improved) = try_peel_direct_appends(
             table_sets,
             &parsed_table,
@@ -271,7 +321,9 @@ pub fn solve_board(
     result
 }
 
-type PlanRank = (u32, usize, usize, usize, u32, u32);
+/// Ranking tuple (lower is better):
+/// `(drags + 2*loose_jokers, loose_jokers, total_drags, dissolved, touched, steps, orphans, -connected)`
+type PlanRank = (u32, u32, u32, usize, usize, usize, u32, u32);
 
 struct PeelChoice {
     set_idx: usize,
@@ -281,10 +333,41 @@ struct PeelChoice {
     rank: PlanRank,
 }
 
+/// Count Jokers in `sets` that an opponent can steal for free with zero rack tiles:
+/// a Joker inside a 4-tile group or sitting at either end of a >=4-tile run.
+pub(crate) fn count_loose_jokers(sets: &[TileSet]) -> u32 {
+    let mut loose = 0u32;
+    for set in sets {
+        match set {
+            TileSet::Group { tiles, .. } if tiles.len() >= 4 => {
+                loose += tiles.iter().filter(|t| t.is_joker()).count() as u32;
+            }
+            TileSet::Run { tiles, .. } if tiles.len() >= 4 => {
+                if tiles.first().is_some_and(|t| t.is_joker()) {
+                    loose += 1;
+                }
+                if tiles.last().is_some_and(|t| t.is_joker()) {
+                    loose += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    loose
+}
+
 fn rank_solution(table_sets: &[Vec<Tile>], res: &SolveResult) -> PlanRank {
     let plan = compile_move_plan(table_sets, res);
     let after = evaluate_rack(&res.remaining_rack);
+    // If we aren't winning this turn, avoid handing opponents a free stealable Joker
+    let loose_j = if res.remaining_rack.is_empty() {
+        0
+    } else {
+        count_loose_jokers(&res.new_sets)
+    };
     (
+        plan.total_drags.saturating_add(loose_j * 2),
+        loose_j,
         plan.total_drags,
         plan.dissolved_sets.len(),
         res.touched_sets.len(),
@@ -434,8 +517,9 @@ fn try_peel_direct_appends(
                     continue;
                 }
                 let cand_rank = rank_solution(table_sets, &candidate);
-                // Require strictly fewer total physical drags (never trade extra touched sets without saving drags)
-                if cand_rank.0 < cur_best_rank.0
+                // Require strictly fewer total physical drags without creating extra loose Jokers
+                if cand_rank.2 < cur_best_rank.2
+                    && cand_rank.1 <= cur_best_rank.1
                     && round_best.as_ref().is_none_or(|b| cand_rank < b.rank)
                 {
                     round_best = Some(PeelChoice {
@@ -517,7 +601,7 @@ fn reconstruct_from_locked(
 /// Measure how directly a table set connects to the player's rack (same-number group
 /// matches, ±1 same-color run extensions, or jokers). Sets with low affinity are locked
 /// first so directly extendable sets stay open for cheap 1-drag plays.
-fn set_rack_affinity(set: &[Tile], rack_counts: &TileCounts) -> u32 {
+pub(crate) fn set_rack_affinity(set: &[Tile], rack_counts: &TileCounts) -> u32 {
     let mut score = 0u32;
     for &t in set {
         match t {
@@ -1276,5 +1360,106 @@ mod tests {
             }
         )
         .is_ok());
+    }
+
+    #[test]
+    fn smart_mode_holds_joker_when_extra_real_gain_is_only_one_tile() {
+        // Without Joker: plays 8_R (1 real tile). With Joker: plays 8_R + 0_K + 10_R
+        // (only 1 extra REAL tile unlocked while 3 other tiles remain in hand).
+        let table = vec![parse_set(&["5_R", "6_R", "7_R"])];
+        let rack = parse_set(&["8_R", "10_R", "0_K", "1_B", "2_Y", "4_K"]);
+        let advice = recommend_strategies(&table, &rack, GameMode::Smart);
+        assert!(advice.playable);
+        assert_eq!(advice.plans[0].kind, PlanKind::HoldJoker);
+        assert_eq!(advice.plans[0].solution.jokers_played, 0);
+        assert_eq!(advice.plans[0].solution.tiles_played, 1);
+        assert!(advice.plans.iter().any(|p| p.kind == PlanKind::UseJoker));
+    }
+
+    #[test]
+    fn smart_mode_spends_joker_to_reach_match_point_one_tile_left() {
+        // Only 3 tiles left in rack: spending 0_K + 9_R drops to 1 tile (match point, -39 pts!)
+        let table = vec![parse_set(&["5_R", "6_R", "7_R"])];
+        let rack = parse_set(&["9_R", "0_K", "1_B"]);
+        let advice = recommend_strategies(&table, &rack, GameMode::Smart);
+        assert!(advice.playable);
+        assert_eq!(advice.plans[0].kind, PlanKind::BestPlay);
+        assert_eq!(advice.plans[0].solution.jokers_played, 1);
+        assert_eq!(advice.plans[0].solution.remaining_rack.len(), 1);
+    }
+
+    #[test]
+    fn smart_mode_holds_second_joker_when_holding_two_jokers() {
+        // Holding 2 Jokers: spending 1 Joker unlocks 10_R + 11_R (2 real tiles -> wise!),
+        // whereas spending the 2nd Joker only adds itself (0 extra real tiles -> wasteful!).
+        let rack = parse_set(&["10_R", "11_R", "0_K", "0_R", "1_B", "4_Y", "7_K"]);
+        let advice = recommend_strategies(&[], &rack, GameMode::Smart);
+        assert!(advice.playable);
+        assert_eq!(advice.plans[0].kind, PlanKind::HoldJoker);
+        assert_eq!(advice.plans[0].solution.jokers_played, 1);
+        assert_eq!(advice.plans[0].solution.tiles_played, 3);
+        assert!(advice.plans.iter().any(|p| p.kind == PlanKind::UseJoker));
+    }
+
+    #[test]
+    fn dp_avoids_leaving_loose_joker_in_four_tile_group_when_pinned_alternative_exists() {
+        // Table has [9_R, 10_R, 11_R, 12_R], rack has [7_K, 7_B, 7_Y, 0_K, 13_R, 1_K].
+        // Optimal play plays 5 rack tiles (7s group + 13_R + 0_K).
+        // Leaving 0_K in [7_K, 7_B, 7_Y, 0_K] or [0_K, 9_R..13_R] creates a loose opponent-stealable Joker;
+        // splitting into pinned 3-tile sets (e.g. [9_R, 10_R, 11_R] + [12_R, 13_R, 0_K] or [9_R, 10_R, 0_K] + [11_R, 12_R, 13_R])
+        // keeps 0 loose jokers!
+        let table = vec![parse_set(&["9_R", "10_R", "11_R", "12_R"])];
+        let rack = parse_set(&["7_K", "7_B", "7_Y", "0_K", "13_R", "1_K"]);
+        let res = solve_board(&table, &rack, SolveOptions::default());
+        assert!(res.playable);
+        assert_eq!(res.tiles_played, 5);
+        assert_eq!(count_loose_jokers(&res.new_sets), 0, "new_sets={:?}", res.new_sets);
+        assert!(verify_solution(&table, &rack, &res, SolveOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn initial_meld_reports_sub_30_progress_and_skips_dead_watch_tiles() {
+        // Both copies of 10_Y and 13_Y are already on the table (0 live outs for 11_Y+12_Y!),
+        // while 6_B has live outs for the [6_R, 6_K] pair.
+        let table = vec![
+            parse_set(&["8_Y", "9_Y", "10_Y"]),
+            parse_set(&["10_Y", "10_R", "10_B"]),
+            parse_set(&["11_Y", "12_Y", "13_Y"]),
+            parse_set(&["13_Y", "13_R", "13_B"]),
+        ];
+        let rack = parse_set(&["8_R", "8_B", "8_K", "11_Y", "12_Y", "6_R", "6_K"]);
+        let advice = recommend_strategies(&table, &rack, GameMode::InitialMeld);
+        assert!(!advice.playable);
+        assert!(
+            advice.tip.contains("24/30 pts (6 short)"),
+            "expected sub-30 progress in tip, got: {}",
+            advice.tip
+        );
+        assert!(
+            !advice.tip.contains("10_Y") && !advice.tip.contains("13_Y"),
+            "tip should not suggest dead 10_Y/13_Y outs, got: {}",
+            advice.tip
+        );
+    }
+
+    #[test]
+    fn fast_path_two_set_finds_minimal_two_set_move_among_many_sets() {
+        // Only Sets 0 and 1 are needed to play 4_R (pull 3_R from Set 0 and 5_R from Set 1 -> [3_R, 4_R, 5_R]).
+        let table = vec![
+            parse_set(&["3_R", "3_B", "3_K", "3_Y"]),
+            parse_set(&["5_R", "5_B", "5_K", "5_Y"]),
+            parse_set(&["1_B", "2_B", "3_B"]),
+            parse_set(&["6_K", "7_K", "8_K"]),
+            parse_set(&["9_Y", "10_Y", "11_Y"]),
+            parse_set(&["12_B", "12_K", "12_Y"]),
+            parse_set(&["13_B", "13_K", "13_Y"]),
+            parse_set(&["1_Y", "2_Y", "3_Y"]),
+        ];
+        let rack = parse_set(&["4_R", "13_Y"]);
+        let res = solve_board(&table, &rack, SolveOptions::default());
+        assert!(res.playable);
+        assert_eq!(res.tiles_played, 1);
+        assert_eq!(res.touched_sets, vec![0, 1]);
+        assert!(verify_solution(&table, &rack, &res, SolveOptions::default()).is_ok());
     }
 }

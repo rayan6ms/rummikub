@@ -181,7 +181,7 @@ pub fn recommend_strategies(
             mode,
             playable: false,
             headline: "Draw a tile".to_string(),
-            tip: format_no_move_tip(rack, &rack_now),
+            tip: format_no_move_tip(table_sets, rack, &rack_now, None),
             rack_now,
             plans: Vec::new(),
         };
@@ -239,10 +239,15 @@ pub fn recommend_strategies(
             )
         };
         let mut plans = vec![win_plan];
-        // If the winning rearrangement is complex (>= 8 drags), also offer a quick 1-set backup
+        // If the winning rearrangement is complex (>= 8 drags), also offer a quick backup
         // in case the turn clock is almost out!
         if plans[0].move_plan.total_drags >= 8
-            && let Some(quick) = find_quick_one_set_play(table_sets, rack, true)
+            && let Some(quick) = find_quick_play(
+                table_sets,
+                rack,
+                true,
+                plans[0].solution.touched_sets.len() >= 4,
+            )
             && !same_move(&plans[0].solution, &quick)
         {
             let qp = make_plan(
@@ -279,12 +284,12 @@ pub fn recommend_strategies(
     }
 
     let mut plans: Vec<StrategyPlan> = Vec::new();
-    let rack_has_joker = rack.iter().any(|t| t.is_joker());
+    let table_tile_count: usize = table_sets.iter().map(Vec::len).sum();
+    let rack_jokers: Vec<Tile> = rack.iter().copied().filter(|t| t.is_joker()).collect();
+    let non_joker_rack: Vec<Tile> = rack.iter().copied().filter(|t| !t.is_joker()).collect();
 
-    // Candidate: Hold Joker (solve without spending any joker from rack)
-    let hold_joker_sol = if rack_has_joker && full_tiles.jokers_played > 0 {
-        let non_joker_rack: Vec<Tile> = rack.iter().copied().filter(|t| !t.is_joker()).collect();
-        let rack_jokers: Vec<Tile> = rack.iter().copied().filter(|t| t.is_joker()).collect();
+    // Candidate: Hold ALL Jokers (solve without spending any joker from rack)
+    let hold_joker_sol = if !rack_jokers.is_empty() && full_tiles.jokers_played > 0 {
         let mut s = solve_board(
             table_sets,
             &non_joker_rack,
@@ -296,7 +301,32 @@ pub fn recommend_strategies(
             },
         );
         if s.playable {
-            s.remaining_rack.extend(rack_jokers);
+            s.remaining_rack.extend(rack_jokers.iter().copied());
+            Some(s)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Candidate: Hold 1 of 2 Jokers when both rack jokers were spent in `full_tiles`
+    let hold_one_joker_sol = if rack_jokers.len() >= 2 && full_tiles.jokers_played >= 2 {
+        let mut one_joker_rack = non_joker_rack.clone();
+        one_joker_rack.push(rack_jokers[0]);
+        let held_rest = &rack_jokers[1..];
+        let mut s = solve_board(
+            table_sets,
+            &one_joker_rack,
+            SolveOptions {
+                objective: Objective::MaxTiles,
+                initial_meld: false,
+                minimize_disruption: true,
+                allow_table_repair: false,
+            },
+        );
+        if s.playable && s.jokers_played == 1 {
+            s.remaining_rack.extend(held_rest.iter().copied());
             Some(s)
         } else {
             None
@@ -352,40 +382,41 @@ pub fn recommend_strategies(
             ));
         }
     } else {
-        // Smart mode:
-        // 1) If a Joker-free move exists, hold rack Joker(s) unless spending them unlocks
-        //    strictly more than `jokers_played` total tiles (i.e. >= 1 extra real tile per Joker).
-        // 2) If NO Joker-free move exists, don't burn a rack Joker in Smart mode just to
-        //    dump 0-1 real tiles (e.g. handing opponents a free Joker on the table): recommend
-        //    drawing & holding the Joker first, with "Spend Joker" as a 1-click alternate tab.
-        let should_hold_with_play = hold_joker_sol.as_ref().is_some_and(|hj| {
-            full_tiles.tiles_played.saturating_sub(hj.tiles_played) <= full_tiles.jokers_played
-        });
-        let real_tiles_with_joker = full_tiles
-            .tiles_played
-            .saturating_sub(full_tiles.jokers_played);
-        let should_draw_to_hold_joker =
-            hold_joker_sol.is_none() && full_tiles.jokers_played > 0 && real_tiles_with_joker < 2;
+        // Smart mode: wise Joker discipline based on extra REAL tiles unlocked per Joker,
+        // match-point pressure (down to <= 1 tile), and late-game deadwood risk.
+        let use_all_wise = if full_tiles.jokers_played == 0 {
+            true
+        } else if let Some(ref one_j) = hold_one_joker_sol {
+            is_joker_spend_wise(&full_tiles, Some(one_j), table_tile_count, rack.len())
+                && is_joker_spend_wise(&full_tiles, hold_joker_sol.as_ref(), table_tile_count, rack.len())
+        } else {
+            is_joker_spend_wise(&full_tiles, hold_joker_sol.as_ref(), table_tile_count, rack.len())
+        };
 
-        if should_hold_with_play {
-            let hj = hold_joker_sol.unwrap();
-            let extra = full_tiles.tiles_played - hj.tiles_played;
+        let use_one_wise = hold_one_joker_sol.as_ref().is_some_and(|one_j| {
+            is_joker_spend_wise(one_j, hold_joker_sol.as_ref(), table_tile_count, rack.len())
+        });
+
+        if !use_all_wise && use_one_wise {
+            let one_j = hold_one_joker_sol.unwrap();
+            let extra_real_2nd =
+                real_tiles_played(&full_tiles).saturating_sub(real_tiles_played(&one_j));
             plans.push(make_plan(
                 PlanKind::HoldJoker,
-                format!("Hold Joker ({})", hj.tiles_played),
+                format!("Hold 1 Joker ({})", one_j.tiles_played),
                 format!(
-                    "Saves your Joker — spending it only gains {} tile{}",
-                    extra,
-                    plural(extra)
+                    "Keeps 1 Joker in reserve — 2nd Joker only unlocks {} extra tile{}",
+                    extra_real_2nd,
+                    plural(extra_real_2nd)
                 ),
                 table_sets,
-                hj,
+                one_j,
             ));
             plans.push(make_plan(
                 PlanKind::UseJoker,
-                format!("Spend Joker ({})", full_tiles.tiles_played),
+                format!("Spend Both ({})", full_tiles.tiles_played),
                 format!(
-                    "Plays {} tile{} ({} pts) by using a Joker",
+                    "Plays {} tile{} ({} pts) using both Jokers",
                     full_tiles.tiles_played,
                     plural(full_tiles.tiles_played),
                     full_tiles.points_played
@@ -393,28 +424,62 @@ pub fn recommend_strategies(
                 table_sets,
                 full_tiles.clone(),
             ));
-        } else if should_draw_to_hold_joker {
-            let draw_sol = crate::unplayable_result(table_sets, rack);
-            let draw_reason = if real_tiles_with_joker == 0 {
-                "Don't hand opponents a free Joker — draw instead".to_string()
+            if let Some(hj) = hold_joker_sol
+                && !plans.iter().any(|p| same_move(&p.solution, &hj))
+            {
+                plans.push(make_plan(
+                    PlanKind::HoldJoker,
+                    format!("Hold Both ({})", hj.tiles_played),
+                    format!("Keeps both Jokers in hand ({} tiles played)", hj.tiles_played),
+                    table_sets,
+                    hj,
+                ));
+            }
+        } else if !use_all_wise {
+            if let Some(hj) = hold_joker_sol {
+                let extra_real =
+                    real_tiles_played(&full_tiles).saturating_sub(real_tiles_played(&hj));
+                plans.push(make_plan(
+                    PlanKind::HoldJoker,
+                    format!("Hold Joker ({})", hj.tiles_played),
+                    format!(
+                        "Saves your Joker — spending it only unlocks {} extra real tile{}",
+                        extra_real,
+                        plural(extra_real)
+                    ),
+                    table_sets,
+                    hj,
+                ));
             } else {
-                "Saves your Joker — spending it only plays 1 real tile".to_string()
-            };
-            plans.push(make_plan(
-                PlanKind::HoldJoker,
-                "Hold Joker (Draw)",
-                draw_reason,
-                table_sets,
-                draw_sol,
-            ));
+                let real_with_j = real_tiles_played(&full_tiles);
+                let draw_sol = crate::unplayable_result(table_sets, rack);
+                let draw_reason = if real_with_j == 0 {
+                    "Don't hand opponents a free Joker — draw instead".to_string()
+                } else {
+                    format!(
+                        "Saves your Joker — spending it only plays {} real tile{}",
+                        real_with_j,
+                        plural(real_with_j)
+                    )
+                };
+                plans.push(make_plan(
+                    PlanKind::HoldJoker,
+                    "Hold Joker (Draw)",
+                    draw_reason,
+                    table_sets,
+                    draw_sol,
+                ));
+            }
             plans.push(make_plan(
                 PlanKind::UseJoker,
                 format!("Spend Joker ({})", full_tiles.tiles_played),
                 format!(
-                    "Plays {} tile{} ({} pts) by using a Joker",
+                    "Plays {} tile{} ({} pts) by using {} Joker{}",
                     full_tiles.tiles_played,
                     plural(full_tiles.tiles_played),
-                    full_tiles.points_played
+                    full_tiles.points_played,
+                    full_tiles.jokers_played,
+                    plural(full_tiles.jokers_played)
                 ),
                 table_sets,
                 full_tiles.clone(),
@@ -422,14 +487,26 @@ pub fn recommend_strategies(
         } else {
             let full_plan = make_plan(
                 PlanKind::BestPlay,
-                format!("Best ({} tile{})", full_tiles.tiles_played, plural(full_tiles.tiles_played)),
+                format!(
+                    "Best ({} tile{})",
+                    full_tiles.tiles_played,
+                    plural(full_tiles.tiles_played)
+                ),
                 if full_tiles.jokers_played > 0 {
-                    format!(
-                        "Worth spending Joker: plays {} tile{} ({} pts)",
-                        full_tiles.tiles_played,
-                        plural(full_tiles.tiles_played),
-                        full_tiles.points_played
-                    )
+                    if full_tiles.remaining_rack.len() <= 1 {
+                        format!(
+                            "Drops to {} tile — worth spending Joker ({} pts)",
+                            full_tiles.remaining_rack.len(),
+                            full_tiles.points_played
+                        )
+                    } else {
+                        format!(
+                            "Worth spending Joker: plays {} tile{} ({} pts)",
+                            full_tiles.tiles_played,
+                            plural(full_tiles.tiles_played),
+                            full_tiles.points_played
+                        )
+                    }
                 } else {
                     format!(
                         "Plays {} tile{} ({} pts)",
@@ -443,8 +520,19 @@ pub fn recommend_strategies(
             );
             plans.push(full_plan);
 
+            if let Some(one_j) = hold_one_joker_sol
+                && !same_move(&plans[0].solution, &one_j)
+            {
+                plans.push(make_plan(
+                    PlanKind::HoldJoker,
+                    format!("Hold 1 Joker ({})", one_j.tiles_played),
+                    format!("Keeps 1 Joker in hand ({} tiles played)", one_j.tiles_played),
+                    table_sets,
+                    one_j,
+                ));
+            }
             if let Some(hj) = hold_joker_sol
-                && !same_move(&plans[0].solution, &hj)
+                && !plans.iter().any(|p| same_move(&p.solution, &hj))
             {
                 plans.push(make_plan(
                     PlanKind::HoldJoker,
@@ -481,10 +569,12 @@ pub fn recommend_strategies(
         }
     }
 
-    // Candidate: Quick Play (<= 1 table set touched!) when the primary plan is complex (>= 3 sets or >= 6 drags)
+    // Candidate: Quick Play (<= 1 table set, or <= 2 sets for very complex moves) under turn clock
     if plans[0].solution.touched_sets.len() >= 3 || plans[0].move_plan.total_drags >= 6 {
         let allow_joker = mode == GameMode::Endgame;
-        if let Some(quick) = find_quick_one_set_play(table_sets, rack, allow_joker)
+        let allow_two_sets =
+            plans[0].move_plan.total_drags >= 8 && plans[0].solution.touched_sets.len() >= 4;
+        if let Some(quick) = find_quick_play(table_sets, rack, allow_joker, allow_two_sets)
             && !plans.iter().any(|p| same_move(&p.solution, &quick))
         {
             let qp = make_plan(
@@ -612,11 +702,13 @@ fn recommend_initial_meld(
 
     let full_meld = solve_board(table_sets, rack, opts_tiles);
     if !full_meld.playable {
+        // Compute exact best sub-30 meld currently sitting in hand for actionable coaching
+        let sub_meld_pts = best_sub_30_meld_points(rack);
         return StrategicAdvice {
             mode: GameMode::InitialMeld,
             playable: false,
             headline: "No 30-pt meld yet — draw".to_string(),
-            tip: format_no_move_tip(rack, &rack_now),
+            tip: format_no_move_tip(table_sets, rack, &rack_now, sub_meld_pts),
             rack_now,
             plans: Vec::new(),
         };
@@ -728,12 +820,75 @@ fn recommend_initial_meld(
     }
 }
 
-/// Fast search for the best move touching at most 1 table set (0 or 1 set),
-/// ideal when the player is short on time on the turn clock.
-fn find_quick_one_set_play(
+#[inline]
+fn real_tiles_played(sol: &SolveResult) -> u32 {
+    sol.tiles_played.saturating_sub(sol.jokers_played)
+}
+
+/// Decides whether spending additional rack Joker(s) in `cand` over `base` is strategically
+/// justified in Smart mode:
+/// - Always yes on an immediate win or match point (leaves <= 1 tile and sheds >= 1 real tile)
+/// - Yes when each extra Joker unlocks >= 2 extra real tiles
+/// - Yes in late game (>= 55 table tiles, <= 5 rack tiles) when shedding >= 11 real pts per Joker
+fn is_joker_spend_wise(
+    cand: &SolveResult,
+    base: Option<&SolveResult>,
+    table_tile_count: usize,
+    rack_len: usize,
+) -> bool {
+    let base_j = base.map_or(0, |b| b.jokers_played);
+    let j_extra = cand.jokers_played.saturating_sub(base_j);
+    if j_extra == 0 {
+        return true;
+    }
+    if cand.remaining_rack.is_empty() {
+        return true;
+    }
+    let real_extra = real_tiles_played(cand).saturating_sub(base.map_or(0, real_tiles_played));
+    if cand.remaining_rack.len() <= 1 && real_extra >= 1 {
+        return true;
+    }
+    if real_extra >= 2 * j_extra {
+        return true;
+    }
+    let pts_extra = cand
+        .points_played
+        .saturating_sub(base.map_or(0, |b| b.points_played));
+    let real_pts_extra = pts_extra.saturating_sub(j_extra * 30);
+    table_tile_count >= 55
+        && rack_len <= 5
+        && real_extra >= j_extra
+        && real_pts_extra >= 11 * j_extra
+}
+
+/// Compute the highest official point value of any pure-rack meld currently in hand (when < 30).
+fn best_sub_30_meld_points(rack: &[Tile]) -> Option<u32> {
+    let rack_counts = TileCounts::from_tiles(rack);
+    let jokers: Vec<_> = rack
+        .iter()
+        .filter_map(|t| match t {
+            Tile::Joker { color } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    let sol = solve_dp(
+        &TileCounts::default(),
+        &rack_counts,
+        Objective::MaxPoints,
+        false,
+        &jokers,
+    )?;
+    let pts: u32 = sol.sets.iter().map(TileSet::points).sum();
+    (pts > 0).then_some(pts)
+}
+
+/// Fast search for the best low-disruption play touching at most 1 table set (0 or 1 set),
+/// optionally falling back to top-affinity 2-set combos when `allow_two_sets` is true.
+fn find_quick_play(
     table_sets: &[Vec<Tile>],
     rack: &[Tile],
     allow_rack_joker: bool,
+    allow_two_sets: bool,
 ) -> Option<SolveResult> {
     // Require all existing table sets to be parseable so untouched sets stay consistent in full_table
     if table_sets.iter().any(|s| TileSet::try_from_tiles(s).is_none()) {
@@ -751,41 +906,73 @@ fn find_quick_one_set_play(
     };
     let rack_counts = TileCounts::from_tiles(&eff_rack);
 
-    let mut best_choice: Option<(Option<usize>, crate::dp::Score)> = None;
+    let mut best_choice: Option<(Vec<usize>, crate::dp::Score)> = None;
 
     // 0-set play (pure rack)
-    if let Some(sc) = solve_dp_score_only(&TileCounts::default(), &rack_counts, Objective::MaxTiles, false)
+    if let Some(sc) =
+        solve_dp_score_only(&TileCounts::default(), &rack_counts, Objective::MaxTiles, false)
         && sc.tiles_played > 0
     {
-        best_choice = Some((None, sc));
+        best_choice = Some((Vec::new(), sc));
     }
 
     // 1-set plays (touching only a single existing table set)
-    for (idx, set) in table_sets.iter().enumerate() {
-        if TileSet::try_from_tiles(set).is_none() {
-            continue;
-        }
-        let tc = TileCounts::from_tiles(set);
-        if let Some(sc) = solve_dp_score_only(&tc, &rack_counts, Objective::MaxTiles, false)
+    let set_counts: Vec<TileCounts> = table_sets
+        .iter()
+        .map(|s| TileCounts::from_tiles(s))
+        .collect();
+    for (idx, tc) in set_counts.iter().enumerate() {
+        if let Some(sc) = solve_dp_score_only(tc, &rack_counts, Objective::MaxTiles, false)
             && sc.tiles_played > 0
         {
-            let take = match best_choice {
+            let take = match &best_choice {
                 None => true,
-                Some((_, bsc)) => sc.better_than(bsc, Objective::MaxTiles),
+                Some((_, bsc)) => sc.better_than(*bsc, Objective::MaxTiles),
             };
             if take {
-                best_choice = Some((Some(idx), sc));
+                best_choice = Some((vec![idx], sc));
             }
         }
     }
 
-    let (chosen_idx, _) = best_choice?;
+    // 2-set fallback (only when 0/1-set found nothing and the main plan is heavy)
+    if best_choice.is_none() && allow_two_sets && table_sets.len() >= 2 {
+        let mut ranked: Vec<(usize, u32)> = table_sets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, crate::set_rack_affinity(s, &rack_counts)))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked.truncate(6);
+        for i in 0..ranked.len() {
+            for j in (i + 1)..ranked.len() {
+                let a = ranked[i].0;
+                let b = ranked[j].0;
+                let mut pair_tc = set_counts[a];
+                pair_tc.add_counts(&set_counts[b]);
+                if let Some(sc) =
+                    solve_dp_score_only(&pair_tc, &rack_counts, Objective::MaxTiles, false)
+                    && sc.tiles_played > 0
+                {
+                    let take = match &best_choice {
+                        None => true,
+                        Some((_, bsc)) => sc.better_than(*bsc, Objective::MaxTiles),
+                    };
+                    if take {
+                        best_choice = Some((vec![a, b], sc));
+                    }
+                }
+            }
+        }
+    }
 
-    // Reconstruct the chosen 0-or-1-set solution
-    let sub_table_tiles: Vec<Tile> = match chosen_idx {
-        Some(idx) => table_sets[idx].clone(),
-        None => Vec::new(),
-    };
+    let (chosen_indices, _) = best_choice?;
+
+    // Reconstruct the chosen quick solution
+    let mut sub_table_tiles: Vec<Tile> = Vec::new();
+    for &idx in &chosen_indices {
+        sub_table_tiles.extend_from_slice(&table_sets[idx]);
+    }
     let sub_counts = TileCounts::from_tiles(&sub_table_tiles);
     let mut jokers = Vec::new();
     for &t in sub_table_tiles.iter().chain(eff_rack.iter()) {
@@ -802,7 +989,7 @@ fn find_quick_one_set_play(
     let mut touched_sets = Vec::new();
     let mut full_table = Vec::new();
     for (i, raw) in table_sets.iter().enumerate() {
-        if Some(i) == chosen_idx {
+        if chosen_indices.contains(&i) {
             touched_sets.push(i);
         } else {
             kept_sets.push(i);
@@ -860,11 +1047,22 @@ fn same_move(a: &SolveResult, b: &SolveResult) -> bool {
         && a.played_from_rack == b.played_from_rack
 }
 
-fn format_no_move_tip(rack: &[Tile], health: &RackHealth) -> String {
+fn format_no_move_tip(
+    table_sets: &[Vec<Tile>],
+    rack: &[Tile],
+    health: &RackHealth,
+    sub_30_pts: Option<u32>,
+) -> String {
     if rack.is_empty() {
         return "No rack tiles detected.".to_string();
     }
-    let mut parts = vec![format!("{} penalty pts in rack", health.deadwood_points)];
+    let mut parts = Vec::new();
+    if let Some(pts) = sub_30_pts {
+        let short = 30u32.saturating_sub(pts);
+        parts.push(format!("Best meld: {pts}/30 pts ({short} short)"));
+    } else {
+        parts.push(format!("{} penalty pts in rack", health.deadwood_points));
+    }
     if health.jokers_held > 0 {
         parts.push(format!(
             "{} Joker{} ready",
@@ -878,27 +1076,79 @@ fn format_no_move_tip(rack: &[Tile], health: &RackHealth) -> String {
     if health.orphan_tiles > 0 {
         parts.push(format!("{} isolated", health.orphan_tiles));
     }
-    // Check if there is a near-group or near-run to watch for
-    let mut counts = [[0u8; 4]; 13];
-    for &t in rack {
-        if let Tile::Number { color, value } = t
-            && (1..=13).contains(&value)
-        {
-            counts[(value - 1) as usize][color as usize] += 1;
+
+    // Card-counted live watch hint: find highest-value near-group or near-run whose
+    // completing tile still has unseen copies left in the deck.
+    let rack_counts = TileCounts::from_tiles(rack);
+    let mut visible = rack_counts;
+    for set in table_sets {
+        visible.add_counts(&TileCounts::from_tiles(set));
+    }
+    let unseen = |n: usize, c: usize| -> u8 { 2u8.saturating_sub(visible.counts[n][c]) };
+
+    let mut best_hint: Option<(u32, String)> = None;
+
+    // 1. Check live near-groups (2+ colors of same number with >= 1 unseen missing color)
+    for n in (0..13).rev() {
+        let present = Color::ALL
+            .iter()
+            .filter(|&&c| rack_counts.counts[n][c as usize] > 0)
+            .count();
+        if present < 2 {
+            continue;
+        }
+        let live_outs: u32 = Color::ALL
+            .iter()
+            .filter(|&&c| rack_counts.counts[n][c as usize] == 0)
+            .map(|&c| unseen(n, c as usize) as u32)
+            .sum();
+        if live_outs > 0 {
+            let score = ((n as u32 + 1) * 4) + live_outs;
+            if best_hint.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                best_hint = Some((score, format!("watch for another {}", n + 1)));
+            }
         }
     }
-    let mut best_hint: Option<String> = None;
-    'outer: for n in (0..13).rev() {
-        let cols: Vec<Color> = Color::ALL
-            .into_iter()
-            .filter(|&c| counts[n][c as usize] > 0)
-            .collect();
-        if cols.len() >= 2 {
-            best_hint = Some(format!("watch for another {}", n + 1));
-            break 'outer;
+
+    // 2. Check live near-runs (adjacent pair or gapped pair with >= 1 unseen completing tile)
+    for c in Color::ALL {
+        let ci = c as usize;
+        for n in 0..12 {
+            if rack_counts.counts[n][ci] > 0 && rack_counts.counts[n + 1][ci] > 0 {
+                let mut outs = Vec::new();
+                let mut live_cnt = 0u32;
+                if n >= 1 && unseen(n - 1, ci) > 0 {
+                    outs.push(Tile::number(c, n as u8).code());
+                    live_cnt += unseen(n - 1, ci) as u32;
+                }
+                if n + 2 < 13 && unseen(n + 2, ci) > 0 {
+                    outs.push(Tile::number(c, (n + 3) as u8).code());
+                    live_cnt += unseen(n + 2, ci) as u32;
+                }
+                if !outs.is_empty() {
+                    let score = ((n as u32 + 2) * 4) + live_cnt;
+                    if best_hint.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                        best_hint = Some((score, format!("watch for {}", outs.join("/"))));
+                    }
+                }
+            }
+            if n + 2 < 13
+                && rack_counts.counts[n][ci] > 0
+                && rack_counts.counts[n + 2][ci] > 0
+                && unseen(n + 1, ci) > 0
+            {
+                let score = ((n as u32 + 2) * 3) + (unseen(n + 1, ci) as u32);
+                if best_hint.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                    best_hint = Some((
+                        score,
+                        format!("watch for {}", Tile::number(c, (n + 2) as u8).code()),
+                    ));
+                }
+            }
         }
     }
-    if let Some(hint) = best_hint {
+
+    if let Some((_, hint)) = best_hint {
         parts.push(hint);
     }
     parts.join(" · ")

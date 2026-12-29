@@ -71,18 +71,19 @@ impl TileCounts {
 }
 
 /// Score tracked by the DP. Lexicographically compared according to `Objective`,
-/// with `orphan_bonus` as a strictly lower-priority 4th tie-breaker so tied optimal
-/// plays prefer shedding isolated rack tiles and keeping connected pairs intact.
+/// with `loose_jokers` (fewer unpinned table jokers) and `orphan_bonus` (card-counted
+/// rack-synergy preservation) as strictly lower-priority tie-breakers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Score {
     pub tiles_played: u16,
     pub points_played: u16,
     pub jokers_played: u8,
+    pub loose_jokers: u8,
     pub orphan_bonus: u16,
 }
 
 impl Score {
-    /// Compare only the primary game-rule optimality fields (ignoring rack-synergy tie-breakers).
+    /// Compare only the primary game-rule optimality fields (ignoring table/rack tie-breakers).
     #[inline]
     pub fn same_primary(self, other: Self) -> bool {
         self.tiles_played == other.tiles_played
@@ -103,6 +104,9 @@ impl Score {
                 if self.points_played != other.points_played {
                     return self.points_played > other.points_played;
                 }
+                if self.loose_jokers != other.loose_jokers {
+                    return self.loose_jokers < other.loose_jokers;
+                }
                 self.orphan_bonus > other.orphan_bonus
             }
             Objective::MaxPoints => {
@@ -115,45 +119,72 @@ impl Score {
                 if self.jokers_played != other.jokers_played {
                     return self.jokers_played < other.jokers_played;
                 }
+                if self.loose_jokers != other.loose_jokers {
+                    return self.loose_jokers < other.loose_jokers;
+                }
                 self.orphan_bonus > other.orphan_bonus
             }
         }
     }
 }
 
-/// Precompute per-(number, color) rack-shedding tie-break weights:
-/// - `2`: completely isolated orphan tile (no same-color ±1/±2 neighbor and no same-number color partner in rack)
-/// - `1`: weakly connected tile (only 1 partner in rack)
-/// - `0`: strongly connected tile (>= 2 partners in rack)
-///
-/// Duplicate copies of the same tile in rack always get `+2` for the 1st copy played
-/// so playing a redundant duplicate is preferred over breaking a single connected tile.
-fn compute_rack_orphan_weights(rack: &TileCounts) -> [[u8; 4]; 13] {
+/// Precompute card-counted per-(number, color) rack-shedding tie-break weights:
+/// - Higher weight => prefer playing/shedding this tile on ties:
+///   - Completely isolated orphans get maximum weight (`6`)
+///   - Pairs whose completing outs are still live in the unseen deck keep lower weight (preserved!)
+///   - Edge numbers `1` and `13` (half as many run extensions) get `+1` shed preference
+///   - Playing 1 copy of an exact duplicate (`r_cnt == 2`) gets `+4` bonus during transition
+fn compute_rack_shed_weights(table: &TileCounts, rack: &TileCounts) -> [[u8; 4]; 13] {
+    let unseen = |n: usize, c: usize| -> u8 {
+        2u8.saturating_sub(table.counts[n][c].saturating_add(rack.counts[n][c]))
+    };
+
     let mut weights = [[0u8; 4]; 13];
     for n in 0..13 {
         for c in 0..4 {
             if rack.counts[n][c] == 0 {
                 continue;
             }
-            let mut partners = 0u8;
+            let mut synergy = 0u8;
+
+            // Adjacent ±1 same-color rack neighbors (weighted by live completing outs)
             if n >= 1 && rack.counts[n - 1][c] > 0 {
-                partners += 1;
+                let live_ends = (if n >= 2 { unseen(n - 2, c) } else { 0 })
+                    + (if n + 1 < 13 { unseen(n + 1, c) } else { 0 });
+                synergy += if live_ends > 0 { 2 } else { 1 };
             }
             if n + 1 < 13 && rack.counts[n + 1][c] > 0 {
-                partners += 1;
+                let live_ends = (if n >= 1 { unseen(n - 1, c) } else { 0 })
+                    + (if n + 2 < 13 { unseen(n + 2, c) } else { 0 });
+                synergy += if live_ends > 0 { 2 } else { 1 };
             }
+            // Gap-2 same-color rack neighbors (weighted by live middle bridge tile)
             if n >= 2 && rack.counts[n - 2][c] > 0 {
-                partners += 1;
+                synergy += if unseen(n - 1, c) > 0 { 2 } else { 1 };
             }
             if n + 2 < 13 && rack.counts[n + 2][c] > 0 {
-                partners += 1;
+                synergy += if unseen(n + 1, c) > 0 { 2 } else { 1 };
             }
+            // Same-number color partner in rack (weighted by live remaining colors)
+            let mut group_partners = 0u8;
+            let mut live_group_outs = 0u8;
             for (oc, &cnt) in rack.counts[n].iter().enumerate() {
-                if oc != c && cnt > 0 {
-                    partners += 1;
+                if oc == c {
+                    continue;
+                }
+                if cnt > 0 {
+                    group_partners += 1;
+                } else {
+                    live_group_outs += unseen(n, oc);
                 }
             }
-            weights[n][c] = 3u8.saturating_sub(partners);
+            if group_partners > 0 {
+                synergy += group_partners * if live_group_outs > 0 { 2 } else { 1 };
+            }
+
+            let base = 6u8.saturating_sub(synergy.min(6));
+            let edge_bonus = u8::from(n == 0 || n == 12);
+            weights[n][c] = base + edge_bonus;
         }
     }
     weights
@@ -317,7 +348,7 @@ fn solve_dp_inner(
         }
     }
     let orphan_weights = if want_bp {
-        compute_rack_orphan_weights(rack)
+        compute_rack_shed_weights(table, rack)
     } else {
         [[0u8; 4]; 13]
     };
@@ -476,10 +507,21 @@ fn solve_dp_inner(
                                     let base = orphan_weights[n][c] as u16;
                                     if r_cnt == 2 && played_real == 1 {
                                         // Playing a redundant duplicate from rack preserves the pair
-                                        base + 2
+                                        base + 4
                                     } else {
                                         base * (played_real as u16)
                                     }
+                                } else {
+                                    0
+                                };
+                                // Penalize a Joker provably stranded on the closing tail of a >=4-tile run
+                                // (i.e. when no further real tile can follow at n+1, so it cannot be sandwiched).
+                                let delta_loose_j = if want_bp
+                                    && j_run > 0
+                                    && ext3 > 0
+                                    && (n == 12 || next_real_1 == 0)
+                                {
+                                    ext3.saturating_sub(real_for_run).min(j_run).saturating_mul(2)
                                 } else {
                                     0
                                 };
@@ -490,6 +532,7 @@ fn solve_dp_inner(
                                         + (delta_rack_j as u16),
                                     points_played: sc.points_played + delta_pts,
                                     jokers_played: sc.jokers_played + delta_rack_j,
+                                    loose_jokers: sc.loose_jokers.saturating_add(delta_loose_j),
                                     orphan_bonus: sc.orphan_bonus + delta_orphan,
                                 };
 
@@ -589,10 +632,17 @@ fn solve_dp_inner(
                         0
                     };
 
+                    let delta_loose_j = if want_bp {
+                        (u8::from(jg1 > 0 && s1 == 4) + u8::from(jg2 > 0 && s2 == 4)) * 2
+                    } else {
+                        0
+                    };
+
                     let new_sc = Score {
                         tiles_played: sc.tiles_played + (delta_rack_j as u16),
                         points_played: sc.points_played + delta_pts,
                         jokers_played: sc.jokers_played + delta_rack_j,
+                        loose_jokers: sc.loose_jokers.saturating_add(delta_loose_j),
                         orphan_bonus: sc.orphan_bonus,
                     };
 
@@ -728,33 +778,48 @@ fn solve_dp_inner(
             }
 
             let real_for_run = eff_table.counts[n][c].min(2) + cdec.played_real - to_groups;
-            let mut supply: Vec<Tile> = Vec::with_capacity((real_for_run + cdec.j_run) as usize);
-            for _ in 0..real_for_run {
-                supply.push(Tile::Number { color, value: val });
-            }
+            let mut real_supply = real_for_run;
+            let mut joker_supply: Vec<Tile> = Vec::with_capacity(cdec.j_run as usize);
             for _ in 0..cdec.j_run {
-                supply.push(next_joker());
+                joker_supply.push(next_joker());
             }
+            let take_joker_first = |reals: &mut u8, jks: &mut Vec<Tile>| -> Tile {
+                if let Some(j) = jks.pop() {
+                    j
+                } else {
+                    *reals = reals.checked_sub(1).expect("supply must cover run slot");
+                    Tile::Number { color, value: val }
+                }
+            };
+            let take_real_first = |reals: &mut u8, jks: &mut Vec<Tile>| -> Tile {
+                if *reals > 0 {
+                    *reals -= 1;
+                    Tile::Number { color, value: val }
+                } else {
+                    jks.pop().expect("supply must cover run slot")
+                }
+            };
 
             let mut next_open2: Vec<(u8, Vec<Tile>)> = Vec::new();
             let mut next_open3: Vec<(u8, Vec<Tile>)> = Vec::new();
             let mut next_open1: Vec<(u8, Vec<Tile>)> = Vec::new();
 
-            // 1. Extend all length-1 runs -> length-2
+            // 1. Extend all length-1 runs -> length-2: prefer placing Jokers in this
+            //    interior slot so opponents must supply the exact missing middle tile to free it.
             for (st, mut tiles) in open1[c].drain(..) {
-                tiles.push(supply.pop().expect("supply must cover open1"));
+                tiles.push(take_joker_first(&mut real_supply, &mut joker_supply));
                 next_open2.push((st, tiles));
             }
-            // 2. Extend all length-2 runs -> length-3
+            // 2. Extend all length-2 runs -> length-3 (prefer real tile on endpoint)
             for (st, mut tiles) in open2[c].drain(..) {
-                tiles.push(supply.pop().expect("supply must cover open2"));
+                tiles.push(take_real_first(&mut real_supply, &mut joker_supply));
                 next_open3.push((st, tiles));
             }
-            // 3. Extend `ext3` length>=3 runs; close the rest
+            // 3. Extend `ext3` length>=3 runs (prefer real tile so >=4-tile ends don't leak Jokers)
             let mut old3: Vec<(u8, Vec<Tile>)> = std::mem::take(&mut open3[c]);
             for _ in 0..cdec.ext3 {
                 let (st, mut tiles) = old3.pop().expect("open3 must cover ext3");
-                tiles.push(supply.pop().expect("supply must cover ext3"));
+                tiles.push(take_real_first(&mut real_supply, &mut joker_supply));
                 next_open3.push((st, tiles));
             }
             for (st, tiles) in old3 {
@@ -764,12 +829,15 @@ fn solve_dp_inner(
                     tiles,
                 });
             }
-            // 4. Start `start` new runs of length 1
+            // 4. Start `start` new runs of length 1 (prefer real tile on start endpoint)
             for _ in 0..cdec.start {
-                let tile = supply.pop().expect("supply must cover start");
+                let tile = take_real_first(&mut real_supply, &mut joker_supply);
                 next_open1.push((val, vec![tile]));
             }
-            debug_assert!(supply.is_empty(), "all run supply tiles must be consumed");
+            debug_assert!(
+                real_supply == 0 && joker_supply.is_empty(),
+                "all run supply tiles must be consumed"
+            );
 
             open1[c] = next_open1;
             open2[c] = next_open2;
@@ -810,10 +878,76 @@ fn solve_dp_inner(
         }
     }
 
+    // If the player is NOT winning this turn, split any >=6-tile run that exposes a loose
+    // head or tail Joker into a pinned 3-tile run + the remaining valid run so opponents
+    // cannot steal the Joker for free (preserving exact tiles and point total).
+    if (best_score.tiles_played as u32) < rack.total() {
+        pin_loose_run_jokers(&mut sets);
+    }
+
     Some(DpSolution {
         score: best_score,
         sets,
         played_real,
         jokers_played: best_score.jokers_played,
     })
+}
+
+fn pin_loose_run_jokers(sets: &mut Vec<TileSet>) {
+    let mut i = 0;
+    while i < sets.len() {
+        let split = match &sets[i] {
+            TileSet::Run {
+                color,
+                start,
+                tiles,
+            } if tiles.len() >= 6 && tiles.first().is_some_and(|t| t.is_joker()) => {
+                let left = TileSet::Run {
+                    color: *color,
+                    start: *start,
+                    tiles: tiles[..3].to_vec(),
+                };
+                let right = TileSet::Run {
+                    color: *color,
+                    start: *start + 3,
+                    tiles: tiles[3..].to_vec(),
+                };
+                if left.is_valid() && right.is_valid() {
+                    Some((left, right))
+                } else {
+                    None
+                }
+            }
+            TileSet::Run {
+                color,
+                start,
+                tiles,
+            } if tiles.len() >= 6 && tiles.last().is_some_and(|t| t.is_joker()) => {
+                let split_at = tiles.len() - 3;
+                let left = TileSet::Run {
+                    color: *color,
+                    start: *start,
+                    tiles: tiles[..split_at].to_vec(),
+                };
+                let right = TileSet::Run {
+                    color: *color,
+                    start: *start + split_at as u8,
+                    tiles: tiles[split_at..].to_vec(),
+                };
+                if left.is_valid() && right.is_valid() {
+                    Some((left, right))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some((left, right)) = split {
+            sets[i] = left;
+            sets.insert(i + 1, right);
+        } else {
+            i += 1;
+        }
+    }
 }
