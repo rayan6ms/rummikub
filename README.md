@@ -9,12 +9,12 @@ A ground-up rewrite of the Rummikub assistant for `rummikub-apps.com` — replac
 | **Runtime** | Tampermonkey + WebSocket + local Python server | **100% in-browser Manifest V3 extension** (zero backend) |
 | **Capture** | `canvas.toDataURL('image/png')` + base64 round-trip | Early `preserveDrawingBuffer: true` hook + direct raw RGBA `getImageData` |
 | **Vision** | 292 background snips + 3,456-image KNN retrained **twice per move** + hardcoded crop % | Dynamic rack detection + cream tile segmentation + **14 embedded 24×24 NCC glyph templates** + O(N) quickselect ink classification (**3.2 ms native / 8.5 ms WASM**) |
-| **Solver & Strategy** | `cvxpy` + `GLPK_MI` (greedy max-tiles only, scrambled entire table, missed duplicates & 30-pt rule) | **Exact number-sweep DP** in pure Rust (**0.07 ms median**, 87× faster than SciPy HiGHS) + divide-and-conquer set locking + **Smart / 30pt / Endgame** strategy engine (Joker-hold rule, deadwood & rack-synergy evaluation, 1-set Quick Play under timer) |
-| **Execution UX** | Static blurred PNG pasted over the board | **Surgical step-by-step move compiler** (anchors untouched tiles in place, eliminates pointless joker swaps) + **live curved SVG arrows** right over `#unity-canvas` (`←` / `→` stepper) + non-overlapping docked panel |
+| **Solver & Strategy** | `cvxpy` + `GLPK_MI` (greedy max-tiles only, scrambled entire table, missed duplicates & 30-pt rule) | **Exact deterministic number-sweep DP** in pure Rust (**0.07 ms median**, 128× faster than SciPy HiGHS) + drag-minimizing set locking & rack-synergy tie-breaking + **Smart / 30pt / Endgame** strategy engine (Joker-hold & draw protection, mid-turn table repair, 1-set Quick Play under timer) |
+| **Execution UX** | Static blurred PNG pasted over the board | **Surgical topological step compiler** (anchors untouched tiles, eliminates felt parking) + **live curved SVG arrows** right over `#unity-canvas` + **Auto-step** live drag verification + **Click-to-Fix** directly on the canvas + non-overlapping docked panel |
 
 ## Strategy Modes
 
-- **Normal (`smart`, default):** Finds winning plays first; otherwise holds rack Jokers unless spending one unlocks ≥ 2 extra tiles, minimizes board edits, evaluates remaining deadwood & hand synergy, and offers a **Quick (≤1 set)** fallback when the optimal play is complex under the turn clock.
+- **Normal (`smart`, default):** Finds winning plays first; holds rack Jokers unless spending them unlocks extra real tiles (advising **Draw & Hold Joker** rather than dumping a free Joker onto the table), minimizes physical tile drags, sheds isolated rack orphans on ties, offers **Repair Table** mid-turn recovery if the board has incomplete sets, and adds a **Quick (≤1 set)** backup under the turn clock.
 - **30pt:** Enforces the official 30-point initial meld rule (valuing Jokers at their exact substituted number) and prefers clearing 30 points without spending a Joker when possible.
 - **Endgame:** Switches priority to shedding maximum penalty deadwood (including burning Jokers before an opponent goes out and sticks you with −30).
 
@@ -31,11 +31,12 @@ A ground-up rewrite of the Rummikub assistant for `rummikub-apps.com` — replac
    - Enable **Developer mode**
    - Click **Load unpacked** and select `extension/dist/`
 3. Open `https://rummikub-apps.com/` and start a match:
-   - **Auto-turn (on by default):** Detects your green avatar turn ring and solves **once** automatically when your turn begins (never interrupts mid-drag, and clears stale overlays automatically when your turn ends). Also auto-switches from **`30pt`** → **`Normal`** once your opening meld is laid down.
-   - **`Space` / `D` / `→`** — Check off current step and advance live arrows (left-hand ergonomic while dragging with mouse)
-   - **`A` / `←`** — Previous step
-   - **`S`** — Manual scan & solve anytime
-   - **`Esc`** — Clear overlay
+   - **Auto-turn & Auto-step (on by default):** Detects your green avatar turn ring, waits for animations to settle, solves once automatically, and auto-checks each step as dragged tiles land on the board. Also auto-switches **`30pt`** → **`Normal`** once your opening meld is down.
+   - **Click-to-Fix:** Open **Fix Tiles** inside `⚙` to click any tile directly on `#unity-canvas` and correct it in two clicks.
+   - **`Space` / `D` / `→`** — Check off current step and advance live arrows manually
+   - **`A` / `←`** — Previous step (pauses Auto-step on that step)
+   - **`S`** — Manual scan & solve anytime (also repairs broken mid-turn tables)
+   - **`Esc`** — Close picker/drawer or clear overlay
 
 ## Local CLI & Verification
 

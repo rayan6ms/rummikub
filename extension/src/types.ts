@@ -60,7 +60,8 @@ export type PlanKind =
   | "best_play"
   | "max_points"
   | "quick_play"
-  | "use_joker";
+  | "use_joker"
+  | "repair_table";
 
 export type TileSource =
   | { kind: "rack" }

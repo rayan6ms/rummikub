@@ -26,6 +26,7 @@ pub enum PlanKind {
     MaxPoints,
     QuickPlay,
     UseJoker,
+    RepairTable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,10 +133,50 @@ pub fn recommend_strategies(
             objective: Objective::MaxTiles,
             initial_meld: false,
             minimize_disruption: true,
+            allow_table_repair: false,
         },
     );
 
     if !full_tiles.playable {
+        // Mid-turn recovery: if the table currently has incomplete/loose sets (e.g. a tile
+        // already pulled from rack or parked on felt), check whether the table alone can be
+        // repaired into 100% valid sets so the player can finish their turn legally.
+        if table_sets.iter().any(|s| TileSet::try_from_tiles(s).is_none()) {
+            let repair = solve_board(
+                table_sets,
+                rack,
+                SolveOptions {
+                    objective: Objective::MaxTiles,
+                    initial_meld: false,
+                    minimize_disruption: true,
+                    allow_table_repair: true,
+                },
+            );
+            if repair.playable {
+                let repair_plan = make_plan(
+                    PlanKind::RepairTable,
+                    "Repair Table",
+                    "Fixes incomplete table sets without spending more rack tiles",
+                    table_sets,
+                    repair,
+                );
+                let drags = repair_plan.move_plan.total_drags;
+                let touched = repair_plan.solution.touched_sets.len() as u32;
+                let tip = format!(
+                    "{drags} drag{} across {touched} set{} — restores a legal board",
+                    plural(drags),
+                    plural(touched)
+                );
+                return StrategicAdvice {
+                    mode,
+                    playable: true,
+                    headline: "Repair table to finish turn".to_string(),
+                    tip,
+                    rack_now,
+                    plans: vec![repair_plan],
+                };
+            }
+        }
         return StrategicAdvice {
             mode,
             playable: false,
@@ -251,6 +292,7 @@ pub fn recommend_strategies(
                 objective: Objective::MaxTiles,
                 initial_meld: false,
                 minimize_disruption: true,
+                allow_table_repair: false,
             },
         );
         if s.playable {
@@ -271,6 +313,7 @@ pub fn recommend_strategies(
             objective: Objective::MaxPoints,
             initial_meld: false,
             minimize_disruption: true,
+            allow_table_repair: false,
         },
     );
 
@@ -558,11 +601,13 @@ fn recommend_initial_meld(
         objective: Objective::MaxTiles,
         initial_meld: true,
         minimize_disruption: true,
+        allow_table_repair: false,
     };
     let opts_pts = SolveOptions {
         objective: Objective::MaxPoints,
         initial_meld: true,
         minimize_disruption: true,
+        allow_table_repair: false,
     };
 
     let full_meld = solve_board(table_sets, rack, opts_tiles);

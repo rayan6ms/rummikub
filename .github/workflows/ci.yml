@@ -32,10 +32,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
       - uses: astral-sh/setup-uv@v5
-      - name: Install wasm-bindgen-cli
+      - name: Resolve wasm-bindgen version
+        id: wb
         run: |
           WB_VER=$(cargo metadata --format-version=1 | jq -r '.packages[] | select(.name=="wasm-bindgen") | .version' | head -n 1)
-          cargo install --locked wasm-bindgen-cli --version "$WB_VER"
+          echo "version=$WB_VER" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wb.outputs.version }}
       - name: Install & verify extension
         working-directory: extension
         run: |

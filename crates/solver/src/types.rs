@@ -329,6 +329,10 @@ pub struct SolveOptions {
     pub initial_meld: bool,
     #[serde(default = "default_true")]
     pub minimize_disruption: bool,
+    /// When true and the table currently contains incomplete/invalid sets (e.g. a mid-turn
+    /// loose tile), allow a 0-rack-tile solution that repairs the table into valid sets.
+    #[serde(default)]
+    pub allow_table_repair: bool,
 }
 
 fn default_true() -> bool {
@@ -341,6 +345,7 @@ impl Default for SolveOptions {
             objective: Objective::MaxTiles,
             initial_meld: false,
             minimize_disruption: true,
+            allow_table_repair: false,
         }
     }
 }

@@ -727,12 +727,16 @@ export class CanvasOverlay {
     centroid: { x: number; y: number },
     extraObstacles: BBox[],
   ): BBox {
-    let tileW = 38;
-    let tileH = 50;
+    let tileH = Math.round(Math.max(36, Math.min(58, det.height * 0.088)));
+    let tileW = Math.round(tileH * 0.72);
     const sample = det.table_sets[0]?.tiles[0];
     if (sample) {
       tileW = Math.round(Math.max(28, Math.min(45, sample.bbox.w * 0.9)));
       tileH = Math.round(Math.max(38, Math.min(58, sample.bbox.h * 0.9)));
+    } else if (det.rack_tiles[0]) {
+      const rt = det.rack_tiles[0];
+      tileW = Math.round(Math.max(28, Math.min(45, rt.bbox.w * 0.82)));
+      tileH = Math.round(Math.max(38, Math.min(58, rt.bbox.h * 0.82)));
     }
 
     const padX = 6;
@@ -748,7 +752,8 @@ export class CanvasOverlay {
     const minY = Math.round(det.height * 0.03);
     const maxY = Math.max(minY, Math.round(det.rack_top_y) - zoneH - 12);
 
-    // Avoid existing sets, previously reserved zones, and the top-right collapse button
+    // Avoid existing sets, previously reserved zones, top-center opponent avatar (3/4p),
+    // and the top-right collapse button
     const obstacles: BBox[] = [
       ...det.table_sets.map((s) => ({
         x: s.bbox.x - 3,
@@ -757,6 +762,12 @@ export class CanvasOverlay {
         h: s.bbox.h + 6,
       })),
       ...extraObstacles,
+      {
+        x: Math.round(det.width * 0.43),
+        y: 0,
+        w: Math.round(det.width * 0.14),
+        h: Math.round(det.height * 0.22),
+      },
       {
         x: Math.round(det.width * 0.85),
         y: 0,

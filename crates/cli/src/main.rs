@@ -92,6 +92,7 @@ fn cmd_batch_solve() {
             objective: c.objective,
             initial_meld: c.initial_meld,
             minimize_disruption: c.minimize_disruption,
+            allow_table_repair: false,
         };
         let t0 = Instant::now();
         let res = solve_board(&table_sets, &rack, opts);

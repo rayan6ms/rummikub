@@ -1896,6 +1896,8 @@ function formatSecondaryHeadline(
         : `Hold Joker — play ${plan.solution.tiles_played} tile${plan.solution.tiles_played === 1 ? "" : "s"}`;
     case "use_joker":
       return `Spend Joker — play ${plan.solution.tiles_played} tile${plan.solution.tiles_played === 1 ? "" : "s"}`;
+    case "repair_table":
+      return "Repair table to finish turn";
     case "max_points":
       return `Shed ${deadwoodDrop} pts (${plan.solution.tiles_played} tile${plan.solution.tiles_played === 1 ? "" : "s"})`;
     default:

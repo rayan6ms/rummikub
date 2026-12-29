@@ -158,8 +158,6 @@ describe("rummikub WASM strategy + vision bindings", () => {
       "uv",
       "run",
       "--no-project",
-      "--python",
-      "/usr/bin/python3",
       "--with",
       "pillow",
       "python",

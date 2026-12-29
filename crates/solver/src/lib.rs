@@ -95,15 +95,16 @@ pub fn solve_board(
         return unplayable_result(table_sets, rack);
     };
 
-    if target_score.tiles_played == 0 {
-        return unplayable_result(table_sets, rack);
-    }
-
     // Parse existing table sets so we know which ones are individually valid & lockable
     let parsed_table: Vec<Option<TileSet>> = table_sets
         .iter()
         .map(|raw| TileSet::try_from_tiles(raw))
         .collect();
+    let has_invalid_table_set = parsed_table.iter().any(Option::is_none);
+
+    if target_score.tiles_played == 0 && !(options.allow_table_repair && has_invalid_table_set) {
+        return unplayable_result(table_sets, rack);
+    }
 
     if !options.minimize_disruption || table_sets.is_empty() {
         let locked = vec![false; table_sets.len()];
@@ -858,6 +859,7 @@ mod tests {
             objective: Objective::MaxTiles,
             initial_meld: true,
             minimize_disruption: true,
+            allow_table_repair: false,
         };
 
         // 9_R + 10_R + Joker(=11_R) = 30 points -> valid initial meld!
@@ -918,6 +920,7 @@ mod tests {
             objective: Objective::MaxPoints,
             initial_meld: true,
             minimize_disruption: true,
+            allow_table_repair: false,
         };
         let res_im = solve_board(&[], &rack, opts);
         assert!(res_im.playable);
@@ -1129,6 +1132,7 @@ mod tests {
             objective: Objective::MaxTiles,
             initial_meld: true,
             minimize_disruption: true,
+            allow_table_repair: false,
         };
         let table = vec![
             parse_set(&["10_R", "11_R", "12_R"]),
@@ -1239,5 +1243,38 @@ mod tests {
         assert_eq!(res.touched_sets.len(), 1);
         assert_eq!(plan.total_drags, 1);
         assert!(verify_solution(&table, &rack, &res, SolveOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn repair_table_fixes_mid_turn_loose_tile_when_no_more_rack_tiles_playable() {
+        // Player already moved 5_R onto felt mid-turn (leaving an incomplete 1-tile set)
+        // and has only an unplayable 13_Y left on the rack.
+        let table = vec![
+            parse_set(&["1_B", "2_B", "3_B"]),
+            parse_set(&["6_R", "7_R", "8_R"]),
+            parse_set(&["5_R"]),
+        ];
+        let rack = parse_set(&["13_Y"]);
+
+        // Standard solve requires >= 1 rack tile
+        assert!(!solve_board(&table, &rack, SolveOptions::default()).playable);
+
+        // Strategy engine offers a 1-drag RepairTable plan to snap 5_R onto [6_R, 7_R, 8_R]
+        let advice = recommend_strategies(&table, &rack, GameMode::Smart);
+        assert!(advice.playable);
+        assert_eq!(advice.plans[0].kind, PlanKind::RepairTable);
+        assert_eq!(advice.plans[0].solution.tiles_played, 0);
+        assert_eq!(advice.plans[0].solution.kept_sets, vec![0]);
+        assert_eq!(advice.plans[0].move_plan.total_drags, 1);
+        assert!(verify_solution(
+            &table,
+            &rack,
+            &advice.plans[0].solution,
+            SolveOptions {
+                allow_table_repair: true,
+                ..SolveOptions::default()
+            }
+        )
+        .is_ok());
     }
 }

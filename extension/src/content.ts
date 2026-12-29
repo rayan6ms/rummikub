@@ -264,7 +264,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
    * to finish and runs a ~8.6ms WASM board scan. If the active step's target set and rack
    * state are satisfied on the live board, automatically checks off the step and advances!
    */
-  const scheduleLiveStepCheck = (): void => {
+  const scheduleLiveStepCheck = (allowFollowUp = true): void => {
     cancelStepCheckTimer();
     if (
       !autoStepEnabled ||
@@ -302,6 +302,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
       if (!canvas) return;
 
       stepCheckInFlight = true;
+      let advanced = false;
       void detectCanvasOnly(canvas)
         .then((liveDet) => {
           if (
@@ -331,6 +332,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
               )
             ) {
               autoStepPausedForStep = null;
+              advanced = true;
               hud.stepBy(1);
             }
           } else {
@@ -350,6 +352,7 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
               simDone.add(i);
             }
             if (allLanded) {
+              advanced = true;
               hud.markAllStepsDone();
             }
           }
@@ -357,8 +360,17 @@ export function mountRummikubAssistant(config: MountConfig = {}): {
         .catch(() => {})
         .finally(() => {
           stepCheckInFlight = false;
+          // One follow-up check handles slower cross-board Unity tile snap animations
+          if (
+            !advanced &&
+            allowFollowUp &&
+            epoch === analysisEpoch &&
+            stepCheckTimer === null
+          ) {
+            scheduleLiveStepCheck(false);
+          }
         });
-    }, 340);
+    }, allowFollowUp ? 340 : 420);
   };
 
   const resolveEffectiveMode = (
